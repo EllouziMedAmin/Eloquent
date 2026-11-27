@@ -266,12 +266,20 @@ def _overlap_badge(overlap: bool, ov_state: str = "", ov_tid: int = None, clicka
 
 
 def transcript_html(snap: dict, show_raw: bool, rtl: bool = False,
-                    resolvable_overlap_ids: set[int] = None) -> str:
+                    resolvable_overlap_ids: set[int] = None,
+                    doc=None, max_width: int = 0) -> str:
+    from eloquent.ui.markdown_math import (
+        TRANSCRIPT_MD_CSS,
+        has_markdown_or_math,
+        render_transcript_fragment_qt,
+    )
+
     esc = html.escape
     multi = bool(snap.get("multi_speaker"))
     ov_clickable = resolvable_overlap_ids or set()
     dir_attr = 'dir="rtl" align="right"' if rtl else 'dir="ltr"'
     out = []
+    used_rich = False
     for p in snap["paragraphs"]:
         pid = p.get("id")
         pref = f"p:{pid}" if pid is not None else ""
@@ -285,21 +293,35 @@ def transcript_html(snap: dict, show_raw: bool, rtl: bool = False,
         )
         t_html = f'<span dir="ltr" style="color:#7d7d7d;font-size:11px">{esc(p["time"])}</span>'
         head = f'{badge}{ov}{t_html}'
+        is_block = False
         if p["status"] == "cleaning":
             head += '<span dir="ltr" style="color:#a1a1aa;font-size:11px"> · polishing…</span>'
             body = f'<span style="color:#9a9a9a"><i>{esc(p["raw"])}</i></span>'
-        elif p["tokens"] and not show_raw:
-            body = " ".join(
-                f'<span style="background-color:#5c4b00">{esc(w)}</span>' if f else esc(w)
-                for w, f in p["tokens"])
+        elif (p.get("clean") or p["tokens"]) and not show_raw:
+            clean_txt = p.get("clean") or " ".join(w for w, _ in p["tokens"])
+            if has_markdown_or_math(clean_txt):
+                body, is_block = render_transcript_fragment_qt(doc, clean_txt, max_width=max_width)
+                used_rich = True
+            elif p["tokens"]:
+                body = " ".join(
+                    f'<span style="background-color:#5c4b00">{esc(w)}</span>' if f else esc(w)
+                    for w, f in p["tokens"])
+            else:
+                body = esc(clean_txt)
         else:
-            body = esc(p["raw"])
+            raw_txt = p["raw"]
+            if has_markdown_or_math(raw_txt):
+                body, is_block = render_transcript_fragment_qt(doc, raw_txt, max_width=max_width)
+                used_rich = True
+            else:
+                body = esc(raw_txt)
         out.append(f'<p style="margin:0 0 2px 0" {dir_attr}>{head}</p>')
+        tag = "div" if is_block else "p"
         if p["note"]:
-            out.append(f'<p style="margin:0 0 2px 0" {dir_attr}>{body}</p>')
+            out.append(f'<{tag} style="margin:0 0 2px 0" {dir_attr}>{body}</{tag}>')
             out.append(f'<p style="margin:0 0 12px 0;color:#e0a526;font-size:11px" dir="ltr" align="left">{esc(p["note"])}</p>')
         else:
-            out.append(f'<p style="margin:0 0 12px 0" {dir_attr}>{body}</p>')
+            out.append(f'<{tag} style="margin:0 0 12px 0" {dir_attr}>{body}</{tag}>')
     for x in snap["loose"]:
         xid = x.get("id")
         xref = f"l:{xid}" if xid is not None else ""
@@ -312,11 +334,20 @@ def transcript_html(snap: dict, show_raw: bool, rtl: bool = False,
             clickable=(ov_tid is not None and ov_tid in ov_clickable),
         )
         t_html = f'<span dir="ltr" style="color:#7d7d7d;font-size:11px">{esc(x["t"])}</span>'
-        out.append(f'<p style="margin:0 0 2px 0" {dir_attr}>{badge}{ov}{t_html}</p>'
-                   f'<p style="margin:0 0 6px 0" {dir_attr}>{esc(x["text"])}</p>')
+        x_txt = x["text"]
+        if has_markdown_or_math(x_txt):
+            x_body, x_block = render_transcript_fragment_qt(doc, x_txt, max_width=max_width)
+            used_rich = True
+            x_tag = "div" if x_block else "p"
+            out.append(f'<p style="margin:0 0 2px 0" {dir_attr}>{badge}{ov}{t_html}</p>'
+                       f'<{x_tag} style="margin:0 0 6px 0" {dir_attr}>{x_body}</{x_tag}>')
+        else:
+            out.append(f'<p style="margin:0 0 2px 0" {dir_attr}>{badge}{ov}{t_html}</p>'
+                       f'<p style="margin:0 0 6px 0" {dir_attr}>{esc(x_txt)}</p>')
     if not out:
         out.append('<p dir="ltr" align="left" style="color:#7d7d7d">The transcript will appear here.</p>')
-    return "".join(out)
+    body_html = "".join(out)
+    return (TRANSCRIPT_MD_CSS + body_html) if used_rich else body_html
 
 
 DARK_DIALOG_STYLE = """
@@ -1138,6 +1169,10 @@ class EloquentWidget(QWidget):
             act.triggered.connect(lambda _chk=False, k=key: self._set_audio_source(k))
             self.src_group.addAction(act)
             self.src_actions[key] = act
+        self.act_denoise = self.menu.addAction("Mic noise cancellation")
+        self.act_denoise.setCheckable(True)
+        self.act_denoise.setChecked(bool(getattr(self.s, "mic_denoise", False)))
+        self.act_denoise.toggled.connect(self._toggle_mic_denoise)
         self.max_spk_menu = self.menu.addMenu("Max speakers")
         self.max_spk_group = QActionGroup(self)
         self.max_spk_actions: dict[int, QAction] = {}
@@ -2152,9 +2187,11 @@ class EloquentWidget(QWidget):
             sb = self.view.verticalScrollBar()
             at_bottom = sb.value() >= sb.maximum() - 30
             keep = sb.value()
+            max_w = max(240, self.view.viewport().width() - 28)
             self.view.setHtml(transcript_html(
                 snap, self.show_raw, rtl=rtl,
                 resolvable_overlap_ids=self.engine.resolvable_overlap_ids(),
+                doc=self.view.document(), max_width=max_w,
             ))
             if self._scroll_to_top_once:
                 self._scroll_to_top_once = False
@@ -2464,6 +2501,9 @@ class EloquentWidget(QWidget):
         self.act_audio.blockSignals(True)
         self.act_audio.setChecked(self.s.save_audio)
         self.act_audio.blockSignals(False)
+        self.act_denoise.blockSignals(True)
+        self.act_denoise.setChecked(bool(getattr(self.s, "mic_denoise", False)))
+        self.act_denoise.blockSignals(False)
         cur_sz = normalize_island_size(getattr(self.s, "island_size", "medium"))
         for k, act in self.size_actions.items():
             act.blockSignals(True)
@@ -2513,6 +2553,17 @@ class EloquentWidget(QWidget):
         if self.engine.status == "listening":
             self._caption("Audio setting applies to the next recording", "hint")
             self.caption_reset.start()
+
+    def _toggle_mic_denoise(self, on: bool):
+        self.s.mic_denoise = bool(on)
+        self.s.save()
+        self.engine.sync_mic_enhancer()
+        if self.engine.busy:
+            msg = "Mic noise cancellation on (next recording)" if on else "Mic noise cancellation off (next recording)"
+        else:
+            msg = "Mic noise cancellation & far-voice boost on" if on else "Mic noise cancellation off"
+        self._caption(msg, "hint")
+        self.caption_reset.start()
 
     def _set_on_top(self, on):
         self.s.always_on_top = on

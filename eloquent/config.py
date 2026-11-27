@@ -107,6 +107,7 @@ class Settings:
     diarize: bool = True              # background multi-speaker identification (Speaker 1, 2, ...)
     max_speakers: int = 0             # 0 = Auto (unlimited), >= 2 caps active speakers to top K
     audio_source: str = "mic"         # "mic" | "system" | "both"
+    mic_denoise: bool = False         # Dual-tap GTCRN mic noise cancellation + far-voice leveling
     device: Optional[int] = None      # None = system default microphone
     loopback_device: Optional[str] = None  # None = default Windows playback speakers
     silence: float = 0.5

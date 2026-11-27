@@ -738,7 +738,8 @@ class State:
                 for x in self.loose
             ],
             "paragraphs": [
-                {"id": p["id"], "time": p["time"], "raw": p["raw"], "tokens": p["tokens"],
+                {"id": p["id"], "time": p["time"], "raw": p["raw"],
+                 "clean": p.get("clean"), "tokens": p["tokens"],
                  "status": p["status"], "note": p["note"],
                  "speaker": self._disp_spk(p.get("speaker", "")),
                  "speaker_id": p.get("speaker", ""),

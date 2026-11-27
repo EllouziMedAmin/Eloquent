@@ -1708,3 +1708,124 @@ def render_report_qt(doc, label: str, md_text: str, max_width: int = 0, rtl: boo
             f'</head><body dir="rtl"><div dir="rtl"><h1>{html.escape(label)}</h1>{rendered_body}</div></body></html>'
         )
     return f"<!DOCTYPE html><html><head>{_QT_CSS}</head><body><h1>{html.escape(label)}</h1>{rendered_body}</body></html>"
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Markdown + LaTeX fragment renderers for live transcripts
+# ---------------------------------------------------------------------------
+
+_TRANSCRIPT_MD_MATH_RE = re.compile(
+    r"(?:"
+    r"\$\$[\s\S]+?\$\$"                           # display math $$...$$
+    r"|(?<!\\)\$[^$\s][^$]*?(?<!\\)\$"            # inline math $...$ (ignores bare prices like $100)
+    r"|\\\([\s\S]+?\\\)"                          # inline math \(...\)
+    r"|\\\[[\s\S]+?\\\]"                          # display math \[...\]
+    r"|\*\*[^*\n]+\*\*"                           # **bold**
+    r"|__[^_\n]+__"                               # __bold__
+    r"|~~[^~\n]+~~"                               # ~~strike~~
+    r"|`[^`\n]+`"                                 # `inline code`
+    r"|```"                                       # fenced code block
+    r"|(?<!\*)\*(?!\s)[^*\n]+(?<!\s)\*(?!\*)"     # *italic*
+    r"|(?:^|\n)[ \t]*(?:#{1,4}\s+|[-*+]\s+|\d+\.\s+|>\s+)"  # block markdown
+    r")"
+)
+_SINGLE_P_RE = re.compile(r"^\s*<p>(.*)</p>\s*$", re.DOTALL)
+_BLOCK_HTML_RE = re.compile(r"<(?:ul|ol|pre|table|h[1-6]|blockquote|div|p\b)", re.IGNORECASE)
+_WEB_FRAG_CACHE: OrderedDict[str, str] = OrderedDict()
+
+TRANSCRIPT_MD_CSS = (
+    "<style>"
+    "code { background-color: #23232b; color: #e2e8f0; font-family: Consolas, monospace; font-size: 12px; padding: 1px 4px; }"
+    "pre { background-color: #1c1c23; color: #e2e8f0; font-family: Consolas, monospace; font-size: 12px; padding: 6px 8px; margin: 4px 0; }"
+    "blockquote { margin: 4px 0; padding: 3px 8px; color: #b8b8c4; background-color: #191920; }"
+    "ul, ol { margin: 4px 0 6px 0; } li { margin: 2px 0; }"
+    "h1, h2, h3, h4 { color: #ffffff; margin: 6px 0 4px 0; }"
+    "table { border-collapse: collapse; margin: 6px 0; }"
+    "th { background-color: #22222c; color: #ffffff; font-weight: 600; padding: 4px 7px; border: 1px solid #383846; }"
+    "td { padding: 4px 7px; border: 1px solid #30303d; }"
+    "</style>"
+)
+
+
+def has_markdown_or_math(text: str) -> bool:
+    """Return True if *text* contains LaTeX math or Markdown formatting worth rendering."""
+    if not text:
+        return False
+    return bool(_TRANSCRIPT_MD_MATH_RE.search(text))
+
+
+def render_transcript_fragment_web(md_text: str) -> str:
+    """Render a transcript paragraph with Markdown + native MathML for the Web UI."""
+    cached = _WEB_FRAG_CACHE.get(md_text)
+    if cached is not None:
+        _WEB_FRAG_CACHE.move_to_end(md_text)
+        return cached
+    masked, tokens = _extract_math(md_text or "")
+    body = _markdown_to_html(masked)
+    res = _stitch_math(body, tokens, ast_to_mathml)
+    m = _SINGLE_P_RE.match(res)
+    if m and not _BLOCK_HTML_RE.search(m.group(1)):
+        res = m.group(1)
+    _WEB_FRAG_CACHE[md_text] = res
+    while len(_WEB_FRAG_CACHE) > 256:
+        _WEB_FRAG_CACHE.popitem(last=False)
+    return res
+
+
+def render_transcript_fragment_qt(doc, md_text: str, max_width: int = 0) -> tuple[str, bool]:
+    """Render a transcript paragraph with Markdown + LaTeX to Qt Rich HTML.
+
+    Returns ``(html_fragment, is_block)``. Registers any complex math QImages onto *doc*.
+    """
+    base_px = 14.5
+    if doc is not None:
+        try:
+            pt = doc.defaultFont().pointSizeF()
+            px = doc.defaultFont().pixelSize()
+            if px > 0:
+                base_px = max(13.5, float(px) * 1.12)
+            elif pt > 0:
+                base_px = max(13.5, float(pt) * 1.45)
+        except Exception:
+            pass
+
+    masked, tokens = _extract_math(md_text or "")
+    body = _markdown_to_html(masked)
+    fg_hex = "#ececf0"
+
+    def render_qt_math(latex: str, display: bool) -> str:
+        if not display:
+            ast = parse_latex(latex)
+            if _is_simple_inline_ast(ast):
+                return f'<span style="font-family:\'Cambria Math\',\'Segoe UI Symbol\',serif;">{_ast_to_simple_html(ast)}</span>'
+        if doc is None:
+            ast = parse_latex(latex)
+            return f'<span style="font-family:\'Cambria Math\',\'Segoe UI Symbol\',serif;">{_ast_to_simple_html(ast)}</span>'
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QTextDocument
+        img, w, h = _render_qt_image(latex, display, base_px, fg_hex)
+        if max_width > 40 and w > max_width:
+            ratio = max_width / w
+            w = max_width
+            h = max(10.0, h * ratio)
+        digest = hashlib.sha1(f"{display}:{int(base_px)}:{latex}".encode("utf-8")).hexdigest()[:16]
+        uri = f"math://{digest}"
+        doc.addResource(QTextDocument.ResourceType.ImageResource, QUrl(uri), img)
+        align = "" if display else ' style="vertical-align: middle;"'
+        return f'<img src="{uri}" width="{int(round(w))}" height="{int(round(h))}"{align}>'
+
+    rendered = _stitch_math(body, tokens, render_qt_math)
+    rendered = rendered.replace(
+        "<table>",
+        '<table border="1" cellspacing="0" cellpadding="5" style="border-color:#353543;margin:6px 0;">',
+    )
+    rendered = re.sub(
+        r'<div class="math-block">(.*?)</div>',
+        r'<p align="center" style="margin:6px 0;">\1</p>',
+        rendered,
+        flags=re.DOTALL,
+    )
+    m = _SINGLE_P_RE.match(rendered)
+    if m and not _BLOCK_HTML_RE.search(m.group(1)):
+        return m.group(1), False
+    return rendered, True

@@ -6,7 +6,11 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from eloquent.ui.markdown_math import render_report_web
+from eloquent.ui.markdown_math import (
+    has_markdown_or_math,
+    render_report_web,
+    render_transcript_fragment_web,
+)
 
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -36,8 +40,10 @@ main{max-width:860px;margin:0 auto;padding:20px 20px 120px}
 .report-body code{padding:1px 5px}.report-body pre{padding:10px 12px;overflow-x:auto}
 .report-body table{border-collapse:collapse;margin:10px 0}.report-body th,.report-body td{border:1px solid var(--line);padding:6px 10px}
 .report-body blockquote{margin:8px 0;padding:4px 12px;border-left:3px solid var(--acc);color:var(--mut)}
-.report-body .math-block{margin:10px 0;overflow-x:auto}
-.report-body math{font-size:1.05em}
+.report-body .math-block,.para .math-block{margin:10px 0;overflow-x:auto}
+.report-body math,.para math{font-size:1.05em}
+.para code{background:#23232b;padding:1px 4px;border-radius:4px;font-family:Consolas,monospace;font-size:.9em}
+.para pre{background:#1c1c23;padding:8px 10px;border-radius:6px;overflow-x:auto;font-family:Consolas,monospace;font-size:.88em}
 .para{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 16px;margin:0 0 12px}
 .para p{margin:0}
 .para .time{display:block;font-size:12px;color:var(--mut);margin-bottom:2px}
@@ -136,8 +142,11 @@ function render(s){
     if(p.overlap){const ob=el('span','ov','overlap'); ob.title='Multiple speakers talked at the same time here'; meta.append(ob);}
     meta.append(document.createTextNode(p.time));
     d.append(meta);
-    const body=el('p'); body.dir=isRtl?'rtl':'auto';
-    if(p.tokens && !showRaw){
+    const body=el('div','para-body'); body.dir=isRtl?'rtl':'auto';
+    if(p.html && !showRaw){
+      const fresh=!seenDone.has(p.id); if(fresh){d.classList.add('fresh'); seenDone.add(p.id);}
+      body.innerHTML=p.html;
+    } else if(p.tokens && !showRaw){
       const fresh=!seenDone.has(p.id); if(fresh){d.classList.add('fresh'); seenDone.add(p.id);}
       p.tokens.forEach(([w,f])=>{body.append(el('span',f?'fix':'',w),' ');});
     } else body.textContent=p.raw;
@@ -220,6 +229,16 @@ class WebUI:
         rep = data.get("report")
         if rep and rep.get("status") == "done" and rep.get("text"):
             data["report"] = dict(rep, html=render_report_web(rep["text"]))
+        paras = data.get("paragraphs")
+        if paras:
+            enriched = []
+            for p in paras:
+                txt = p.get("clean") or ""
+                if txt and has_markdown_or_math(txt):
+                    enriched.append(dict(p, html=render_transcript_fragment_web(txt)))
+                else:
+                    enriched.append(p)
+            data["paragraphs"] = enriched
         return json.dumps(data).encode("utf-8")
 
     def _serve(self, port: int) -> str:

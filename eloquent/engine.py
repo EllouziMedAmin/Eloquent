@@ -30,6 +30,7 @@ import numpy as np
 from .audio import LoopbackCapture, MicCapture
 from .cleaner import Cleaner, DICTATION_PAUSE_SEC
 from .config import config_dir, is_arabic_speech, normalize_overlap_mode
+from .denoise import DualTapMicEnhancer, ensure_denoiser_model, level_speech_segment
 from .diarizer import Diarizer, build_speaker_extractor, ensure_speaker_model
 from .llm import make_overlap_provider, make_provider
 from .llm.prompts import build_format_instruction
@@ -47,7 +48,8 @@ class _StreamPipe:
 
     def __init__(self, tag: str, vad, preroll: int, partial_every: int,
                  max_samples: int = int(8.0 * SAMPLE_RATE),
-                 use_diarizer: bool = True, fixed_speaker: str = "", partial_prefix: str = ""):
+                 use_diarizer: bool = True, fixed_speaker: str = "", partial_prefix: str = "",
+                 enhancer: Optional[DualTapMicEnhancer] = None):
         self.tag = tag
         self.vad = vad
         self.preroll = preroll
@@ -57,8 +59,12 @@ class _StreamPipe:
         self.use_diarizer = use_diarizer
         self.fixed_speaker = fixed_speaker
         self.partial_prefix = partial_prefix
+        self.enhancer = enhancer
         self.buf = collections.deque()
         self.buf_len = 0
+        self.asr_ring = collections.deque()
+        self.asr_ring_start = 0
+        self.asr_ring_len = 0
         self.since_partial = 0
         self.last_partial = ""
         self.partial_cut = 0
@@ -68,6 +74,28 @@ class _StreamPipe:
         self.last_end_sec = -1.0
         self.level = 0.0
         self.last_frame_t = time.monotonic()
+
+    def push_asr_samples(self, frame: np.ndarray):
+        self.asr_ring.append(frame)
+        self.asr_ring_len += len(frame)
+        max_ring = self.max_samples + int(10.0 * SAMPLE_RATE)
+        while self.asr_ring_len - len(self.asr_ring[0]) >= max_ring and len(self.asr_ring) > 1:
+            dropped = len(self.asr_ring.popleft())
+            self.asr_ring_len -= dropped
+            self.asr_ring_start += dropped
+
+    def slice_asr_samples(self, start_idx: int, length: int) -> Optional[np.ndarray]:
+        if length <= 0 or self.asr_ring_len == 0:
+            return None
+        ring_end = self.asr_ring_start + self.asr_ring_len
+        if start_idx < self.asr_ring_start or start_idx >= ring_end:
+            return None
+        end_idx = min(ring_end, start_idx + length)
+        if end_idx - start_idx < int(0.75 * length):
+            return None
+        full = np.concatenate(self.asr_ring) if len(self.asr_ring) > 1 else self.asr_ring[0]
+        off = start_idx - self.asr_ring_start
+        return full[off:off + (end_idx - start_idx)].copy()
 
 
 class Engine:
@@ -84,6 +112,8 @@ class Engine:
         self.last_session_dir = None
         self.recognizer = None
         self.vad_path = None
+        self._denoiser_path: Optional[Path] = None
+        self._denoiser_lock = threading.Lock()
         self.extractor = None
         self.segmenter = None
         self._segmenter_tried = False
@@ -178,6 +208,8 @@ class Engine:
                 self.log(f"Speech model ready in {time.time() - t0:.1f}s")
                 if s.diarize:
                     self._load_speaker_extractor(models)
+                if getattr(s, "mic_denoise", False):
+                    self._ensure_denoiser_path(models)
                 self.refresh_provider()
             except Exception:
                 self._loaded = False
@@ -223,6 +255,37 @@ class Engine:
         if self.settings.diarize and self._loaded and self.extractor is None:
             threading.Thread(target=self._load_speaker_extractor, daemon=True, name="eloquent-diar-load").start()
         self.set_max_speakers(getattr(self.settings, "max_speakers", 0))
+        self.sync_mic_enhancer()
+
+    def _ensure_denoiser_path(self, models_dir: Path = None) -> Optional[Path]:
+        with self._denoiser_lock:
+            if self._denoiser_path is not None and self._denoiser_path.exists():
+                return self._denoiser_path
+            mdir = models_dir or self.settings.resolved_models_dir()
+            try:
+                self._denoiser_path = ensure_denoiser_model(mdir, self.log)
+                self.log("[denoise] Mic noise cancellation ready (GTCRN dual-tap)")
+                return self._denoiser_path
+            except Exception as e:
+                self.log(f"[denoise] Disabled ({type(e).__name__}: {e})", "warn")
+                return None
+
+    def sync_mic_enhancer(self):
+        """Pre-download GTCRN (~0.5 MB) in the background when mic noise cancellation is toggled on."""
+        if getattr(self.settings, "mic_denoise", False) and self._loaded and self._denoiser_path is None:
+            threading.Thread(target=self._ensure_denoiser_path, daemon=True, name="eloquent-denoise-load").start()
+
+    def _make_mic_enhancer(self) -> Optional[DualTapMicEnhancer]:
+        if not getattr(self.settings, "mic_denoise", False):
+            return None
+        path = self._ensure_denoiser_path()
+        if path is None:
+            return None
+        try:
+            return DualTapMicEnhancer(path)
+        except Exception as e:
+            self.log(f"[denoise] Could not start enhancer ({type(e).__name__}: {e})", "warn")
+            return None
 
     def clear_compose_history(self):
         self.compose_history.clear()
@@ -373,6 +436,7 @@ class Engine:
         self._resume_t0 = self._session_t0
         self._paused.clear()
         max_samples = int(max_utt * SAMPLE_RATE)
+        mic_enh = self._make_mic_enhancer() if (wav_path is None and src in ("mic", "both")) else None
         self._pipes: dict[str, _StreamPipe] = {}
         if wav_path is not None:
             self._pipes["file"] = _StreamPipe(
@@ -383,6 +447,7 @@ class Engine:
             self._pipes["mic"] = _StreamPipe(
                 "mic", build_vad(self.vad_path, s.vad_threshold, silence, max_utt),
                 preroll, partial_every, max_samples=max_samples, use_diarizer=False, fixed_speaker="You", partial_prefix="You: ",
+                enhancer=mic_enh,
             )
             self._pipes["system"] = _StreamPipe(
                 "system", build_vad(self.vad_path, s.vad_threshold, silence, max_utt),
@@ -393,6 +458,7 @@ class Engine:
             self._pipes[src] = _StreamPipe(
                 src, build_vad(self.vad_path, s.vad_threshold, silence, max_utt),
                 preroll, partial_every, max_samples=max_samples, use_diarizer=(self.diarizer is not None),
+                enhancer=(mic_enh if src == "mic" else None),
             )
 
         self._stop.clear()
@@ -510,6 +576,7 @@ class Engine:
                         for pipe in self._pipes.values():
                             pipe.level = 0.0
                             try:
+                                self._flush_pipe_enhancer(pipe, self._active_sec)
                                 pipe.vad.flush()
                                 self._drain_pipe(pipe, self._active_sec)
                             except Exception as e:
@@ -537,6 +604,8 @@ class Engine:
                     for p in self._pipes.values():
                         p.last_frame_t = now_r
                         p.level = 0.0
+                        if p.enhancer is not None:
+                            p.enhancer.reset()
 
                 try:
                     tag, frame = q.get(timeout=0.04)
@@ -588,18 +657,37 @@ class Engine:
             self.level = pipe.level
             self._process_pipe(pipe, frame, allow_partial=False, elapsed=None)
 
+    def _flush_pipe_enhancer(self, pipe: _StreamPipe, elapsed):
+        if pipe.enhancer is None:
+            return
+        for vad_f, asr_f in pipe.enhancer.flush():
+            self._process_pipe_aligned(pipe, vad_f, asr_f, allow_partial=False, elapsed=elapsed)
+
     def _process_pipe(self, pipe: _StreamPipe, frame: np.ndarray, allow_partial: bool, elapsed):
-        pipe.samples += len(frame)
+        if pipe.enhancer is None:
+            self._process_pipe_aligned(pipe, frame, frame, allow_partial=allow_partial, elapsed=elapsed)
+            return
+        pairs = pipe.enhancer.process_frame(frame)
+        for vad_f, asr_f in pairs:
+            # Show clean denoised level on the Dynamic Island waveform so room noise doesn't peg the bars
+            pipe.level = float(np.sqrt(np.mean(vad_f * vad_f)))
+            self._process_pipe_aligned(pipe, vad_f, asr_f, allow_partial=allow_partial, elapsed=elapsed)
+
+    def _process_pipe_aligned(self, pipe: _StreamPipe, vad_frame: np.ndarray, asr_frame: np.ndarray,
+                              allow_partial: bool, elapsed):
+        pipe.samples += len(vad_frame)
         vad = pipe.vad
-        vad.accept_waveform(frame)
-        pipe.buf.append(frame)
-        pipe.buf_len += len(frame)
+        vad.accept_waveform(vad_frame)
+        if pipe.enhancer is not None:
+            pipe.push_asr_samples(asr_frame)
+        pipe.buf.append(asr_frame)
+        pipe.buf_len += len(asr_frame)
         speaking = vad.is_speech_detected()
 
         # sherpa-onnx Silero VAD suppresses max_speech_duration after its first forced cut until silence;
         # flush cleanly at max_samples so continuous fast speech still emits bounded segments and partials.
         if speaking:
-            pipe.speech_samples += len(frame)
+            pipe.speech_samples += len(vad_frame)
             if pipe.speech_samples >= pipe.max_samples and vad.empty():
                 vad.flush()
                 pipe.speech_samples = 0
@@ -621,7 +709,7 @@ class Engine:
             pipe.buf_len -= dropped
             pipe.partial_cut = max(0, pipe.partial_cut - dropped)
 
-        pipe.since_partial += len(frame)
+        pipe.since_partial += len(vad_frame)
         buf_sec = pipe.buf_len / SAMPLE_RATE
 
         # Prefix-locked partial decoding: keep decoded tail <= ~5.2 s + bounded adaptive cooldown
@@ -632,6 +720,8 @@ class Engine:
             pipe.since_partial = 0
             full = np.concatenate(pipe.buf)
             tail = full[pipe.partial_cut:]
+            if pipe.enhancer is not None and len(tail) >= 256:
+                tail = level_speech_segment(tail)
             t_dec = time.monotonic()
             try:
                 if supports_words and len(tail) > int(4.4 * SAMPLE_RATE):
@@ -678,8 +768,16 @@ class Engine:
         """Transcribe every finished utterance on a pipe and route to State (+ Diarizer if applicable)."""
         vad = pipe.vad
         while not vad.empty():
-            seg = np.asarray(vad.front.samples, dtype=np.float32)
+            seg_start = int(vad.front.start)
+            vad_seg = np.asarray(vad.front.samples, dtype=np.float32)
             vad.pop()
+            if pipe.enhancer is not None:
+                aligned = pipe.slice_asr_samples(seg_start, len(vad_seg))
+                seg = level_speech_segment(aligned) if aligned is not None else vad_seg
+            else:
+                seg = vad_seg
+            if len(seg) < int(0.12 * SAMPLE_RATE):
+                continue
             t1 = time.time()
             try:
                 text, words = transcribe_detailed(self.recognizer, seg)
@@ -770,6 +868,7 @@ class Engine:
         self.level = 0.0
         try:
             for pipe in self._pipes.values():
+                self._flush_pipe_enhancer(pipe, elapsed)
                 pipe.vad.flush()
                 self._drain_pipe(pipe, elapsed)
         except Exception as e:

@@ -757,6 +757,14 @@ class SettingsDialog(QDialog):
             self.loopback.addItem(s.loopback_device, s.loopback_device)
         self.loopback.setCurrentIndex(max(0, self.loopback.findData(s.loopback_device)))
         lay.addLayout(self._field("System output (loopback)", self.loopback))
+        lay.addWidget(_divider())
+
+        self.mic_denoise = ToggleSwitch(bool(getattr(s, "mic_denoise", False)))
+        lay.addWidget(_SwitchRow(
+            "Noise cancellation & far-voice boost",
+            self.mic_denoise,
+            "Filters background noise (GTCRN, 0.5 MB) and lifts quiet/distant voices on your microphone. System audio stays untouched.",
+        ))
         pl.addLayout(self._section("Speech & audio input", card_cap))
 
         # Speakers & storage card
@@ -1237,6 +1245,7 @@ class SettingsDialog(QDialog):
         s.max_speakers = int(self.max_speakers.currentData() or 0)
         s.speech_language = normalize_speech_language(self.speech_lang.currentData())
         s.audio_source = self.source.currentData() or "mic"
+        s.mic_denoise = self.mic_denoise.isChecked()
         s.device = self.mic.currentData()
         s.loopback_device = self.loopback.currentData()
         s.hotkey = hk
