@@ -181,20 +181,51 @@ def _resolve_speaker_id(
     default_speaker: str = "",
     new_speaker_map: Optional[dict[str, str]] = None,
     next_num_ref: Optional[list[int]] = None,
+    max_speakers: int = 0,
+    used_in_clip: Optional[set[str]] = None,
 ) -> str:
     """Map Gemini's returned speaker label back to an existing canonical `Speaker N` ID when matched."""
     lbl = (raw_label or "").strip()
     low = lbl.lower()
-    if not lbl:
-        return default_speaker or (known_speakers[0][0] if known_speakers else "Speaker 1")
+    cap = int(max_speakers) if int(max_speakers or 0) >= 2 else 0
+    known_cids = [cid for cid, _ in known_speakers if cid]
+    if cap >= 2:
+        # Restrict fallback candidates to labels within 1..cap whenever possible
+        capped_known = [
+            cid for cid in known_cids
+            if not (re.match(r"^speaker\s+(\d+)$", cid.strip().lower()) and int(cid.split()[-1]) > cap)
+        ]
+        if capped_known:
+            known_cids = capped_known
 
-    # Map explicit unknown/new speaker sentinels to sequential unused Speaker N IDs
+    def _pick_existing_for_cap() -> str:
+        used = used_in_clip or set()
+        # Prefer a known speaker not yet used in this overlap clip (typically the second simultaneous voice)
+        for cid in known_cids:
+            if cid not in used and cid != default_speaker:
+                return cid
+        for cid in known_cids:
+            if cid not in used:
+                return cid
+        if default_speaker and (not known_cids or default_speaker in known_cids):
+            return default_speaker
+        return known_cids[0] if known_cids else "Speaker 1"
+
+    if not lbl:
+        return default_speaker or (known_cids[0] if known_cids else "Speaker 1")
+
+    # Map explicit unknown/new speaker sentinels to sequential unused Speaker N IDs (respecting max_speakers cap)
     if re.match(r"^(?:new[\s_-]*speaker|unknown(?:[\s_-]*speaker)?|other(?:[\s_-]*speaker)?)(?:[\s_-]*\d+)?$", low):
         key = re.sub(r"[\s_-]+", "_", low)
         if new_speaker_map is not None and key in new_speaker_map:
             return new_speaker_map[key]
         if next_num_ref is None:
             next_num_ref = [_next_speaker_number(known_speakers)]
+        if cap >= 2 and (next_num_ref[0] <= 0 or next_num_ref[0] > cap or len(known_cids) >= cap):
+            cid = _pick_existing_for_cap()
+            if new_speaker_map is not None:
+                new_speaker_map[key] = cid
+            return cid
         cid = f"Speaker {next_num_ref[0]}"
         next_num_ref[0] += 1
         if new_speaker_map is not None:
@@ -211,20 +242,32 @@ def _resolve_speaker_id(
             lookup[f"{disp.strip()} ({cid.strip()})".lower()] = cid
 
     if low in lookup:
-        return lookup[low]
+        matched = lookup[low]
+        if cap >= 2 and known_cids and matched not in known_cids:
+            return _pick_existing_for_cap()
+        return matched
 
     # Handle patterns like "Sarah (Speaker 1)" or "Speaker 1 - Sarah"
     m_paren = re.search(r"\(([^)]+)\)", lbl)
     if m_paren and m_paren.group(1).strip().lower() in lookup:
-        return lookup[m_paren.group(1).strip().lower()]
+        matched = lookup[m_paren.group(1).strip().lower()]
+        if cap >= 2 and known_cids and matched not in known_cids:
+            return _pick_existing_for_cap()
+        return matched
     head = re.split(r"\s*[\(\-:]\s*", lbl, maxsplit=1)[0].strip().lower()
     if head in lookup:
-        return lookup[head]
+        matched = lookup[head]
+        if cap >= 2 and known_cids and matched not in known_cids:
+            return _pick_existing_for_cap()
+        return matched
 
-    # Normalize bare "speaker 3" -> "Speaker 3"
+    # Normalize bare "speaker 3" -> "Speaker 3" (clamped when max_speakers cap is active)
     m_spk = re.match(r"^speaker\s+(\d+)$", low)
     if m_spk:
-        return f"Speaker {int(m_spk.group(1))}"
+        num = int(m_spk.group(1))
+        if cap >= 2 and num > cap:
+            return _pick_existing_for_cap()
+        return f"Speaker {num}"
     return lbl
 
 
@@ -316,6 +359,7 @@ class GeminiOverlapAudioProvider:
         default_speaker: str = "",
         prev_speaker: str = "",
         next_speaker_num: int = 0,
+        max_speakers: int = 0,
         custom_vocabulary: Optional[str] = None,
         speech_language: Optional[str] = None,
     ) -> list[dict[str, str]]:
@@ -352,19 +396,34 @@ class GeminiOverlapAudioProvider:
             contents.append(f'REFERENCE VOICE for "{lbl}"{prev_hint}:')
             contents.append(t.Part.from_bytes(data=wav_b, mime_type="audio/wav"))
 
+        cap = int(max_speakers) if int(max_speakers or 0) >= 2 else 0
+        at_cap = (cap >= 2 and (len(anchor_labels) >= cap or len(spk_list) >= cap))
         meta_lines: list[str] = []
         if anchor_labels:
-            meta_lines.append(
-                "Allowed matched speaker labels (ONLY use if the voice matches that reference clip): "
-                + ", ".join(anchor_labels)
-                + '.\nFor ANY voice in the TARGET clip that does NOT match one of those reference voices, label it "NEW_SPEAKER".'
-            )
+            if at_cap:
+                meta_lines.append(
+                    f"This recording has at most {cap} speakers. Match EVERY voice in the TARGET clip to one of: "
+                    + ", ".join(anchor_labels)
+                    + '. Do NOT invent a new speaker.'
+                )
+            else:
+                meta_lines.append(
+                    "Allowed matched speaker labels (ONLY use if the voice matches that reference clip): "
+                    + ", ".join(anchor_labels)
+                    + '.\nFor ANY voice in the TARGET clip that does NOT match one of those reference voices, label it "NEW_SPEAKER".'
+                )
         elif spk_list:
             names = [f'"{disp or cid}"' for cid, disp in spk_list]
-            meta_lines.append(
-                "Known speakers so far: " + ", ".join(names)
-                + '. Use "NEW_SPEAKER" for any additional voice.'
-            )
+            if at_cap:
+                meta_lines.append(
+                    f"This recording has at most {cap} speakers: " + ", ".join(names)
+                    + ". Match every voice to one of these speakers."
+                )
+            else:
+                meta_lines.append(
+                    "Known speakers so far: " + ", ".join(names)
+                    + '. Use "NEW_SPEAKER" for any additional voice.'
+                )
         if vocab:
             terms, pairs = parse_custom_vocabulary(vocab)
             if terms:
@@ -424,7 +483,9 @@ class GeminiOverlapAudioProvider:
 
         # Map speaker names back to canonical IDs and merge consecutive same-speaker items
         new_spk_map: dict[str, str] = {}
-        next_num_ref = [_next_speaker_number(spk_list, hint=next_speaker_num)]
+        init_next = int(next_speaker_num) if (cap >= 2 and next_speaker_num == 0 and at_cap) else _next_speaker_number(spk_list, hint=next_speaker_num)
+        next_num_ref = [init_next]
+        used_in_clip: set[str] = set()
         resolved: list[dict[str, str]] = []
         for item in parsed:
             cid = _resolve_speaker_id(
@@ -433,7 +494,10 @@ class GeminiOverlapAudioProvider:
                 default_speaker=default_speaker,
                 new_speaker_map=new_spk_map,
                 next_num_ref=next_num_ref,
+                max_speakers=cap,
+                used_in_clip=used_in_clip,
             )
+            used_in_clip.add(cid)
             txt = item["text"].strip()
             if not txt:
                 continue

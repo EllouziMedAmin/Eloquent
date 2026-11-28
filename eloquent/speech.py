@@ -225,10 +225,11 @@ def build_vad(vad_path: Path, threshold: float, silence: float, max_utterance: f
 
 
 def _extract_words(result) -> list[dict]:
-    """Group BPE tokens from OfflineRecognitionResult into word spans: [{'w', 't0', 't1'}]."""
+    """Group BPE tokens from OfflineRecognitionResult into word spans: [{'w', 't0', 't1', 'conf'}]."""
     tokens = getattr(result, "tokens", None) or []
     times = getattr(result, "timestamps", None) or []
     durs = getattr(result, "durations", None) or []
+    lps = getattr(result, "ys_log_probs", None) or []
     if not tokens or len(tokens) != len(times):
         return []
     words = []
@@ -236,16 +237,28 @@ def _extract_words(result) -> list[dict]:
         t0 = float(times[i])
         dur = float(durs[i]) if i < len(durs) and durs[i] > 0 else 0.08
         t1 = t0 + dur
+        lp = float(lps[i]) if i < len(lps) else None
         starts_word = (not words) or tok.startswith((" ", "\u2581"))
         piece = tok.lstrip(" \u2581")
         if not piece:
             continue
         if starts_word:
-            words.append({"w": piece, "t0": t0, "t1": t1})
+            words.append({"w": piece, "t0": t0, "t1": t1, "_lps": [lp] if lp is not None else []})
         else:
             words[-1]["w"] += piece
             words[-1]["t1"] = max(words[-1]["t1"], t1)
+            if lp is not None:
+                words[-1]["_lps"].append(lp)
+    for w in words:
+        w_lps = w.pop("_lps", [])
+        w["conf"] = float(np.exp(min(w_lps))) if w_lps else 0.0
     return words
+
+
+def mean_word_confidence(words: list[dict]) -> float:
+    """Return mean word-level acoustic confidence in [0, 1], or 0.0 when unavailable."""
+    vals = [float(w["conf"]) for w in (words or ()) if w.get("conf", 0.0) > 0.0]
+    return float(sum(vals) / len(vals)) if vals else 0.0
 
 
 def transcribe(recognizer, samples: np.ndarray) -> str:

@@ -679,6 +679,7 @@ class SpeakerClusterer:
         self._spk_centroids: dict[str, np.ndarray] = {}
         self._turn_prev_spk: dict[int, str] = {}
         self.last_id_remap: dict[str, str] = {}
+        self._last_compacted_cids: dict[str, str] = {}
         self._edit_history: list[tuple[
             list[set[int]],
             list[tuple[np.ndarray, np.ndarray, set[int]]],
@@ -776,6 +777,18 @@ class SpeakerClusterer:
     def speaker_count(self) -> int:
         return len({t.get("speaker") for t in self.turns if t.get("speaker")})
 
+    def active_speakers(self) -> list[str]:
+        """Return active canonical speaker IDs ordered by total duration descending."""
+        dur_by_spk: dict[str, float] = {}
+        for t in self.turns:
+            sp = t.get("speaker")
+            if sp:
+                dur_by_spk[sp] = dur_by_spk.get(sp, 0.0) + float(t.get("dur", 0.0))
+        return sorted(
+            dur_by_spk.keys(),
+            key=lambda cid: (-dur_by_spk[cid], self._spk_num(cid), cid),
+        )
+
     def manual_edit_count(self) -> int:
         if self._edit_history:
             return len(self._edit_history)
@@ -798,22 +811,37 @@ class SpeakerClusterer:
     @staticmethod
     def _compute_id_remap(old_by_spk: dict[str, list[int]],
                           new_mapping: dict[int, str],
-                          merged: Optional[tuple[str, str]] = None) -> dict[str, str]:
+                          merged: Optional[tuple[str, str]] = None,
+                          compacted: Optional[dict[str, str]] = None) -> dict[str, str]:
         id_remap: dict[str, str] = {}
+        comp = compacted or {}
+        replaced_targets = set(comp.values()) - set(comp.keys())
         merged_src = merged[0] if merged is not None else None
         for old_cid, tids in old_by_spk.items():
+            if old_cid in comp:
+                if comp[old_cid] != old_cid:
+                    id_remap[old_cid] = comp[old_cid]
+                continue
             counts: dict[str, int] = {}
             for tid in tids:
                 ncid = new_mapping.get(tid)
                 if ncid:
                     counts[ncid] = counts.get(ncid, 0) + 1
             if counts:
-                # Persistent IDs: if old_cid still exists (and wasn't explicitly merged away), it was NOT renumbered
-                if old_cid != merged_src and counts.get(old_cid, 0) > 0:
+                # Persistent IDs: if old_cid still exists (and wasn't explicitly merged away
+                # or recycled for a compacted speaker), it was NOT renumbered.
+                if (
+                    old_cid != merged_src
+                    and old_cid not in replaced_targets
+                    and counts.get(old_cid, 0) > 0
+                ):
                     continue
                 best = max(counts.items(), key=lambda kv: (kv[1], kv[0] == old_cid))[0]
                 if best != old_cid:
                     id_remap[old_cid] = best
+        for old_cid, new_cid in comp.items():
+            if old_cid != new_cid:
+                id_remap[old_cid] = new_cid
         if merged is not None:
             src, dst = merged
             dst_new = id_remap.get(dst, dst)
@@ -850,11 +878,14 @@ class SpeakerClusterer:
                      new_mapping: dict[int, str],
                      old_names: dict[str, str],
                      merged: Optional[tuple[str, str]] = None,
-                     dissolved: Optional[str] = None) -> dict[str, str]:
+                     dissolved: Optional[str] = None,
+                     compacted: Optional[dict[str, str]] = None) -> dict[str, str]:
         """Keep custom display names aligned with their real clusters after renumbering."""
         if not old_names:
             return {}
         new_names: dict[str, str] = {}
+        comp = compacted or {}
+        replaced_targets = set(comp.values()) - set(comp.keys())
         items = list(old_names.items())
         if merged is not None:
             src, dst = merged
@@ -864,6 +895,23 @@ class SpeakerClusterer:
                 items.insert(0, (dst, dst_name))
         if dissolved is not None:
             items = [(cid, nm) for cid, nm in items if cid != dissolved]
+
+        # Prioritize compacted clusters first so a dropped cluster whose old slot was recycled
+        # cannot steal the compacted cluster's new slot.
+        if comp:
+            remaining_items = []
+            for old_cid, custom_name in items:
+                if not custom_name:
+                    continue
+                if old_cid in comp:
+                    ncid = comp[old_cid]
+                    if ncid not in new_names and custom_name != ncid:
+                        new_names[ncid] = custom_name
+                elif old_cid in replaced_targets:
+                    continue
+                else:
+                    remaining_items.append((old_cid, custom_name))
+            items = remaining_items
 
         tracked = []
         untracked = []
@@ -946,8 +994,9 @@ class SpeakerClusterer:
             dst_locks.update(src_locks)
 
         mapping = self._recluster()
-        self.last_id_remap = self._compute_id_remap(old_by_spk, mapping, merged=(src_label, dst_label))
-        remapped = self._remap_names(old_by_spk, mapping, old_names or {}, merged=(src_label, dst_label))
+        comp = self._last_compacted_cids
+        self.last_id_remap = self._compute_id_remap(old_by_spk, mapping, merged=(src_label, dst_label), compacted=comp)
+        remapped = self._remap_names(old_by_spk, mapping, old_names or {}, merged=(src_label, dst_label), compacted=comp)
         self._sync_locks_to_names(remapped)
         return mapping, remapped
 
@@ -1003,8 +1052,9 @@ class SpeakerClusterer:
         self._retired_cids.add(src_label)
         self._must_link_sets = [s - src_ids for s in self._must_link_sets if len(s - src_ids) >= 2]
         mapping = self._recluster()
-        self.last_id_remap = self._compute_id_remap(old_by_spk, mapping)
-        remapped = self._remap_names(old_by_spk, mapping, old_names or {}, dissolved=src_label)
+        comp = self._last_compacted_cids
+        self.last_id_remap = self._compute_id_remap(old_by_spk, mapping, compacted=comp)
+        remapped = self._remap_names(old_by_spk, mapping, old_names or {}, dissolved=src_label, compacted=comp)
         self._sync_locks_to_names(remapped)
         return mapping, remapped
 
@@ -1097,16 +1147,27 @@ class SpeakerClusterer:
                          ) -> tuple[dict[int, str], dict[str, str]]:
         """Update max speaker cap (0 = Auto, >= 2 caps to top K) and immediately recluster."""
         cap = int(max_speakers) if int(max_speakers or 0) >= 2 else 0
-        if cap == self.max_speakers:
-            return {}, dict(old_names or {})
+        changed_cap = (cap != self.max_speakers)
         old_by_spk = self._speaker_turn_ids()
         self.max_speakers = cap
         if not self.turns:
             self.last_id_remap = {}
             return {}, dict(old_names or {})
+        cur_spks = set(old_by_spk.keys())
+        violates_cap = (
+            cap >= 2
+            and (
+                len(cur_spks) > cap
+                or any(cap < self._spk_num(c) < 10**8 for c in cur_spks)
+            )
+        )
+        if not changed_cap and not violates_cap:
+            return {}, dict(old_names or {})
         mapping = self._recluster()
-        self.last_id_remap = self._compute_id_remap(old_by_spk, mapping)
-        remapped = self._remap_names(old_by_spk, mapping, old_names or {})
+        comp = self._last_compacted_cids
+        self.last_id_remap = self._compute_id_remap(old_by_spk, mapping, compacted=comp)
+        remapped = self._remap_names(old_by_spk, mapping, old_names or {}, compacted=comp)
+        self._sync_locks_to_names(remapped)
         return mapping, remapped
 
     def _is_overlap_bridge(self, vec: np.ndarray, dur: float) -> bool:
@@ -1237,6 +1298,7 @@ class SpeakerClusterer:
         return confirmed_sub, older
 
     def _recluster(self) -> dict[int, str]:
+        self._last_compacted_cids = {}
         confirmed = [
             i for i, t in enumerate(self.turns)
             if t["dur"] >= self.min_confirm_dur and not t.get("bridge")
@@ -1646,6 +1708,55 @@ class SpeakerClusterer:
                 used_cids.add(cid)
                 reserved_cids.add(cid)
 
+        # When a max_speakers cap is active, compact any out-of-range "Speaker N" (N > cap)
+        # into the smallest unused slot in 1..cap so capping to 2 never leaves "Speaker 2" + "Speaker 3".
+        compacted_cids: dict[str, str] = {}
+        if self.max_speakers >= 2:
+            cap = self.max_speakers
+            for ci in range(n_comp):
+                cid = assigned_cid[ci]
+                num = self._spk_num(cid)
+                if cap < num < 10**8:
+                    k = 1
+                    while k <= cap and f"Speaker {k}" in used_cids:
+                        k += 1
+                    if k <= cap:
+                        new_cid = f"Speaker {k}"
+                        assigned_cid[ci] = new_cid
+                        used_cids.discard(cid)
+                        used_cids.add(new_cid)
+                        compacted_cids[cid] = new_cid
+            if compacted_cids:
+                replaced_targets = set(compacted_cids.values()) - set(compacted_cids.keys())
+                old_locks = dict(self._locked_anchors)
+                old_names_map = dict(self._spk_names)
+                old_cents = dict(self._spk_centroids)
+                for old_cid, new_cid in compacted_cids.items():
+                    self._locked_anchors.pop(old_cid, None)
+                    self._spk_names.pop(old_cid, None)
+                    self._spk_centroids.pop(old_cid, None)
+                    self._retired_cids.discard(new_cid)
+                for old_cid, new_cid in compacted_cids.items():
+                    if old_cid in old_locks:
+                        self._locked_anchors[new_cid] = old_locks[old_cid]
+                    else:
+                        self._locked_anchors.pop(new_cid, None)
+                    if old_cid in old_names_map:
+                        self._spk_names[new_cid] = old_names_map[old_cid]
+                    else:
+                        self._spk_names.pop(new_cid, None)
+                    if old_cid in old_cents:
+                        self._spk_centroids[new_cid] = old_cents[old_cid]
+                if locked_owner:
+                    new_lo: dict[int, str] = {}
+                    for tid, lcid in locked_owner.items():
+                        if lcid in compacted_cids:
+                            new_lo[tid] = compacted_cids[lcid]
+                        elif lcid not in replaced_targets:
+                            new_lo[tid] = lcid
+                    locked_owner = new_lo
+        self._last_compacted_cids = compacted_cids
+
         max_num = max((self._spk_num(cid) for cid in used_cids if self._spk_num(cid) < 10**8), default=0)
         self._next_spk_num = max(1, max_num + 1)
 
@@ -1806,13 +1917,26 @@ class SpeakerClusterer:
         return removed_spk
 
     def next_available_speaker_num(self, exclude_turn_id: Optional[int] = None) -> int:
-        """Return smallest unused `Speaker N` number, ignoring any solo ID owned only by *exclude_turn_id*."""
+        """Return smallest unused `Speaker N` number, ignoring any solo ID owned only by *exclude_turn_id*.
+
+        When `max_speakers >= 2` is already reached, returns `0` so overlap separation never allocates above the cap.
+        """
         used = {
             t.get("speaker", "")
             for t in self.turns
             if t.get("speaker") and (exclude_turn_id is None or t["id"] != exclude_turn_id)
         }
         reserved = used | set(self._spk_names.keys()) | set(self._locked_anchors.keys()) | self._retired_cids
+        if self.max_speakers >= 2:
+            if len(used) >= self.max_speakers:
+                return 0
+            for k in range(1, self.max_speakers + 1):
+                if f"Speaker {k}" not in reserved:
+                    return k
+            for k in range(1, self.max_speakers + 1):
+                if f"Speaker {k}" not in used:
+                    return k
+            return 0
         k = 1
         while f"Speaker {k}" in reserved:
             k += 1
@@ -1826,7 +1950,8 @@ class Diarizer(threading.Thread):
     def __init__(self, extractor, state, session=None, log=print,
                  arabic_mode: bool = False, max_speakers: int = 0,
                  segmenter=None, on_segment_audio=None,
-                 preserve_overlap_zones: bool = False):
+                 preserve_overlap_zones: bool = False,
+                 on_redecode: Optional[Callable[[np.ndarray], tuple[str, list[dict]]]] = None):
         super().__init__(daemon=True, name="eloquent-diarizer")
         self.extractor = extractor
         self.state = state
@@ -1836,6 +1961,8 @@ class Diarizer(threading.Thread):
         self.segmenter = segmenter
         self.on_segment_audio = on_segment_audio
         self.preserve_overlap_zones = bool(preserve_overlap_zones)
+        self.on_redecode = on_redecode
+        self._prev_turn: Optional[dict] = None
         self.clusterer = SpeakerClusterer(arabic_mode=arabic_mode, max_speakers=max_speakers)
         self._cluster_lock = threading.Lock()
         self.q: "queue.Queue[Optional[tuple]]" = queue.Queue()
@@ -1876,6 +2003,10 @@ class Diarizer(threading.Thread):
     def speaker_count(self) -> int:
         with self._cluster_lock:
             return self.clusterer.speaker_count()
+
+    def active_speakers(self) -> list[str]:
+        with self._cluster_lock:
+            return self.clusterer.active_speakers()
 
     def manual_edit_count(self) -> int:
         with self._cluster_lock:
@@ -1992,7 +2123,9 @@ class Diarizer(threading.Thread):
                     seg_id, start_sec, vdur, vec, subs,
                     bridge_hint=bool(meta.get("heavy_overlap")),
                 )
-                id_remap = self.clusterer._compute_id_remap(old_by_spk, mapping)
+                id_remap = self.clusterer._compute_id_remap(
+                    old_by_spk, mapping, compacted=self.clusterer._last_compacted_cids,
+                )
             entries = [(seg_id, stamp, start_sec, ptxt or text, spk)]
             if self.on_segment_audio is not None:
                 audio_records.append({
@@ -2038,7 +2171,9 @@ class Diarizer(threading.Thread):
                             "heavy_overlap": bool(meta.get("heavy_overlap")),
                             "overlap_sec": float(meta.get("overlap_sec", 0.0)),
                         })
-                id_remap = self.clusterer._compute_id_remap(old_by_spk, mapping)
+                id_remap = self.clusterer._compute_id_remap(
+                    old_by_spk, mapping, compacted=self.clusterer._last_compacted_cids,
+                )
             for rec in pending_recs:
                 rec["speaker"] = mapping.get(rec["turn_id"], rec["speaker"])
                 audio_records.append(rec)
@@ -2047,12 +2182,110 @@ class Diarizer(threading.Thread):
             seg_id, entries, mapping, old_by_spk=old_by_spk, id_remap=id_remap,
             overlap_ids=overlap_ids,
         )
+        if (
+            len(parts) == 1
+            and not overlap_ids
+            and not self.arabic_mode
+            and self.on_redecode is not None
+        ):
+            sa, sb, ptxt, vec, vdur, _ = parts[0]
+            cur_text = (ptxt or text).strip()
+            cur_spk = mapping.get(seg_id, entries[0][4])
+            cur_dur = len(samples) / SAMPLE_RATE
+            from .speech import mean_word_confidence
+            cur_turn = {
+                "id": seg_id,
+                "start": float(start_sec),
+                "end": float(start_sec) + cur_dur,
+                "dur": cur_dur,
+                "samples": samples,
+                "text": cur_text,
+                "conf": mean_word_confidence(words),
+                "vec": vec,
+                "spk": cur_spk,
+            }
+            self._maybe_redecode_with_prev(cur_turn, mapping)
+        else:
+            self._prev_turn = None
+
         if audio_records and self.on_segment_audio is not None:
             try:
                 self.on_segment_audio(audio_records)
             except Exception as e:
                 self.log(f"[overlap-audio] callback error: {type(e).__name__}: {e}", "warn")
         self._sync_needed = True
+
+    def _maybe_redecode_with_prev(self, cur: dict, mapping: dict[int, str]) -> None:
+        """Safeguarded Pillar 1: re-decode stitched audio when two adjacent loose turns belong
+        to the same speaker and the first was cut short/unfinished.
+
+        Safeguards:
+          1. Strict cluster + cosine (`cos >= 0.55`) + short gap (`<= 1.6s`) + unfinished/`< 2.6s` gate.
+          2. Only runs when diarizer queue is idle and both turns are still un-flushed in `state.loose`.
+          3. Strict confidence gain (`new_conf >= sep_conf + 0.015`) + anti-word-drop (`>= 0.85x`).
+          4. Runs inside BELOW_NORMAL priority diarizer thread; never blocks live partials.
+        """
+        prev = self._prev_turn
+        self._prev_turn = cur
+        if prev is None or self.q.qsize() >= 2:
+            return
+        if prev["vec"] is None or cur["vec"] is None or prev["conf"] <= 0.0 or cur["conf"] <= 0.0:
+            return
+        gap = cur["start"] - prev["end"]
+        if gap < -0.15 or gap > 1.6:
+            return
+        gap = max(0.0, gap)
+        comb_dur = prev["dur"] + min(gap, 0.30) + cur["dur"]
+        if comb_dur > 10.5:
+            return
+        unfinished = (not prev["text"].rstrip().endswith(SENTENCE_END)) or (prev["dur"] < 2.6)
+        if not unfinished:
+            return
+        prev_spk = mapping.get(prev["id"], prev["spk"])
+        if not prev_spk or prev_spk != cur["spk"]:
+            return
+        cos = float(np.dot(prev["vec"], cur["vec"]))
+        if cos < 0.55:
+            return
+        if not self.state.has_loose_pair(prev["id"], cur["id"]):
+            return
+
+        gap_pad = np.zeros(int(min(gap, 0.30) * SAMPLE_RATE), dtype=np.float32)
+        tail_pad = np.zeros(int(0.15 * SAMPLE_RATE), dtype=np.float32)
+        stitched = np.concatenate([prev["samples"], gap_pad, cur["samples"], tail_pad]).astype(np.float32, copy=False)
+        try:
+            res = self.on_redecode(stitched)
+        except Exception as e:
+            self.log(f"[redecode] skipped ({type(e).__name__}: {e})", "warn")
+            return
+        if not res:
+            return
+        new_txt, new_words = res
+        new_txt = (new_txt or "").strip()
+        if not new_txt:
+            return
+
+        from .speech import mean_word_confidence
+        new_conf = mean_word_confidence(new_words)
+        wa = max(1, len(prev["text"].split()))
+        wb = max(1, len(cur["text"].split()))
+        sep_words = wa + wb
+        new_words_n = len(new_txt.split())
+        sep_conf = (prev["conf"] * wa + cur["conf"] * wb) / sep_words
+
+        if new_words_n < max(1, int(0.85 * sep_words)):
+            return
+        if new_conf < sep_conf + 0.015:
+            return
+        if self.state.merge_loose_turns(prev["id"], cur["id"], new_txt):
+            self._prev_turn = None
+            self.log(
+                f"[redecode] Merged turns {prev['id']}+{cur['id']} "
+                f"(cos={cos:.2f}, conf {sep_conf:.2f}->{new_conf:.2f})"
+            )
+
+    def reset_redecode_history(self) -> None:
+        self._prev_turn = None
 
     def flush_and_wait(self, timeout: float = 30.0) -> None:
         if not self.is_alive():
