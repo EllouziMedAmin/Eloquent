@@ -7,14 +7,15 @@ from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QRectF, Qt, QVariantAn
 from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
                                QHBoxLayout, QHeaderView, QKeySequenceEdit, QLabel, QLineEdit, QMessageBox,
-                               QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTableWidget,
+                               QPushButton, QScrollArea, QSizePolicy, QSlider, QStackedWidget, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import APP_NAME
 from ..audio import AUDIO_SOURCES, list_input_devices, list_loopback_devices
-from ..config import (DEFAULT_LLM_MODEL, DEFAULT_OVERLAP_AUDIO_MODEL, ISLAND_SIZES, LLM_MODELS,
-                      OVERLAP_AUDIO_MODELS, OVERLAP_MODES, SPEECH_LANGUAGES, is_arabic_speech,
-                      normalize_island_size, normalize_overlap_mode, normalize_speech_language)
+from ..config import (DEFAULT_LLM_MODEL, DEFAULT_OVERLAP_AUDIO_MODEL, ISLAND_CAPTION_MIN_W, ISLAND_DEFAULT_W,
+                      ISLAND_MIN_W, ISLAND_PILL_MIN_W, LLM_MODELS, OVERLAP_AUDIO_MODELS, OVERLAP_MODES,
+                      SPEECH_LANGUAGES, is_arabic_speech, normalize_island_width, normalize_overlap_mode,
+                      normalize_speech_language)
 from ..hotkeys import parse_hotkey
 from ..textutil import format_custom_vocabulary, parse_custom_vocabulary
 
@@ -188,6 +189,34 @@ QFrame#card {
     border-radius: 12px;
 }
 QFrame#divider { background: rgba(255, 255, 255, 12); border: none; }
+QSlider::groove:horizontal {
+    height: 4px;
+    background: rgba(255, 255, 255, 24);
+    border-radius: 2px;
+}
+QSlider::sub-page:horizontal {
+    background: #f5f5f7;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    background: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 50);
+    width: 14px;
+    height: 14px;
+    margin: -5px 0;
+    border-radius: 7px;
+}
+QSlider::handle:horizontal:hover {
+    background: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 180);
+}
+QLabel#widthPill {
+    color: #e4e4e7;
+    background: rgba(255, 255, 255, 14);
+    border-radius: 7px;
+    padding: 2px 8px;
+    font: 600 8.5pt "Segoe UI";
+}
 QFrame#tabBar {
     background: #151518;
     border: 1px solid rgba(255, 255, 255, 14);
@@ -689,34 +718,42 @@ class SettingsDialog(QDialog):
         pl.setContentsMargins(0, 2, 4, 2)
         pl.setSpacing(12)
 
-        # Dynamic Island size selector (steady fixed width preset)
+        # Dynamic Island continuous width slider (also resizable directly by dragging edges)
         card_ui, ulay = self._card()
-        sz_row = QHBoxLayout()
-        sz_row.setSpacing(10)
+        sz_top = QHBoxLayout()
+        sz_top.setSpacing(10)
         sz_col = QVBoxLayout()
         sz_col.setSpacing(1)
-        sz_col.addWidget(_label("Island size", "rowTitle"))
-        sz_col.addWidget(_label("Fixed steady width while speaking (no resizing mid-sentence).", "hint", wrap=True))
-        sz_row.addLayout(sz_col, 1)
+        sz_col.addWidget(_label("Island width", "rowTitle"))
+        sz_col.addWidget(_label(
+            "Drag the island's left or right edge anytime to resize freely. Shrink below 160 px for a minimal recording signal; hover expands all controls.",
+            "hint", wrap=True,
+        ))
+        sz_top.addLayout(sz_col, 1)
+        self._island_width_pill = QLabel("", objectName="widthPill")
+        self._island_width_pill.setAlignment(Qt.AlignCenter)
+        sz_top.addWidget(self._island_width_pill, 0, Qt.AlignTop)
+        ulay.addLayout(sz_top)
 
-        seg_box = QFrame(objectName="tabBar")
-        seg_lay = QHBoxLayout(seg_box)
-        seg_lay.setContentsMargins(3, 3, 3, 3)
-        seg_lay.setSpacing(3)
-        self._island_size = normalize_island_size(getattr(s, "island_size", "medium"))
-        self._size_buttons: dict[str, QPushButton] = {}
-        for key, label in ISLAND_SIZES:
-            b = QPushButton(label)
-            b.setObjectName("segTab")
-            b.setCheckable(True)
-            b.setAutoDefault(False)
-            b.setCursor(Qt.PointingHandCursor)
-            b.setChecked(key == self._island_size)
-            b.clicked.connect(lambda _c=False, k=key: self._select_island_size(k))
-            seg_lay.addWidget(b)
-            self._size_buttons[key] = b
-        sz_row.addWidget(seg_box, 0, Qt.AlignVCenter)
-        ulay.addLayout(sz_row)
+        slider_row = QHBoxLayout()
+        slider_row.setSpacing(8)
+        self._island_width_slider = QSlider(Qt.Horizontal)
+        self._island_width_slider.setRange(ISLAND_MIN_W, 640)
+        self._island_width_slider.setSingleStep(8)
+        self._island_width_slider.setPageStep(32)
+        self._island_width_slider.setCursor(Qt.PointingHandCursor)
+        cur_w = normalize_island_width(getattr(s, "island_width", 0), getattr(s, "island_size", "medium"))
+        self._island_width_slider.setValue(min(640, cur_w))
+        self._island_width_slider.valueChanged.connect(self._sync_island_width_label)
+        btn_reset_w = QPushButton("Reset")
+        btn_reset_w.setObjectName("subtle")
+        btn_reset_w.setAutoDefault(False)
+        btn_reset_w.setCursor(Qt.PointingHandCursor)
+        btn_reset_w.clicked.connect(lambda: self._island_width_slider.setValue(ISLAND_DEFAULT_W))
+        slider_row.addWidget(self._island_width_slider, 1)
+        slider_row.addWidget(btn_reset_w, 0)
+        ulay.addLayout(slider_row)
+        self._sync_island_width_label(self._island_width_slider.value())
         pl.addLayout(self._section("Dynamic Island", card_ui))
 
         # Speech & capture card
@@ -1063,13 +1100,20 @@ class SettingsDialog(QDialog):
         return page
 
     # ------------------------------------------------------------------ #
-    def _select_island_size(self, key: str):
-        self._island_size = normalize_island_size(key)
-        for k, btn in self._size_buttons.items():
-            btn.setChecked(k == self._island_size)
+    def _sync_island_width_label(self, val: int):
+        w = int(val)
+        if w < ISLAND_CAPTION_MIN_W:
+            tag = "Mini · Signal only"
+        elif w < ISLAND_PILL_MIN_W:
+            tag = "Compact · Captions"
+        elif w <= 400:
+            tag = "Standard"
+        else:
+            tag = "Wide"
+        self._island_width_pill.setText(f"{tag} · {w} px")
 
-    def selected_island_size(self) -> str:
-        return self._island_size
+    def selected_island_width(self) -> int:
+        return int(self._island_width_slider.value())
 
     def _sync_speech_language(self):
         lang = self.speech_lang.currentData() or "parakeet"
@@ -1257,7 +1301,7 @@ class SettingsDialog(QDialog):
         s.compose_selection = self.compose_selection.isChecked()
         s.restore_clipboard = self.restore_clipboard.isChecked()
         s.dictation_sound = self.dictation_sound.isChecked()
-        s.island_size = self.selected_island_size()
+        s.island_width = self.selected_island_width()
         folder = self.folder.text().strip()
         s.sessions_dir = "" if folder == str(s.resolved_sessions_dir()) and not s.sessions_dir else folder
         s.save()

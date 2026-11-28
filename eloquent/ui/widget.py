@@ -34,7 +34,7 @@ if sys.platform == "win32":
                 pass
     os.environ.setdefault("QT_LOGGING_RULES", "qt.gui.icc.warning=false")
 
-from PySide6.QtCore import (QEasingCurve, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, QUrl,
+from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, QUrl,
                             QVariantAnimation, Signal)
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QCursor, QDesktopServices, QFont, QGuiApplication, QIcon,
                            QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient)
@@ -45,8 +45,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
 
 from .. import APP_NAME, __version__
 from ..audio import AUDIO_SOURCES, AUDIO_SOURCE_LABELS
-from ..config import (ISLAND_SIZES, ROOT, SETTINGS_FILE, config_dir, is_arabic_speech,
-                      normalize_island_size, normalize_speech_language)
+from ..config import (ISLAND_CAPTION_MIN_W, ISLAND_DEFAULT_W, ISLAND_MAX_W, ISLAND_MIN_W, ISLAND_PILL_MIN_W,
+                      ROOT, SETTINGS_FILE, config_dir, is_arabic_speech, normalize_island_width,
+                      normalize_speech_language)
 from ..llm.prompts import REPORT_FORMATS
 from ..paste import capture_selection_copy, get_external_foreground, play_cue, send_paste
 from ..session import _short_report_tag, delete_session, list_sessions
@@ -59,7 +60,7 @@ HOTKEY_COMPOSE_ID = 3
 HOTKEY_SWITCH_MODEL_ID = 4
 HOTKEY_PAUSE_ID = 5
 
-# Dynamic Island shadow margins & user-selectable steady size presets
+# Dynamic Island shadow margins & dynamic sizing constants
 SHADOW_PAD_X = 8
 SHADOW_PAD_TOP = 4
 SHADOW_PAD_BOT = 10
@@ -68,27 +69,11 @@ ISLAND_TOAST_MIN_W, ISLAND_TOAST_MAX_W, ISLAND_TOAST_H = 92, 380, 32
 COMPACT_WIDTH = 520
 PANEL_HEIGHT = 350
 MIN_EXPANDED_W, MIN_EXPANDED_H = 340, 210
-
-ISLAND_PRESETS = {
-    "small": {
-        "idle_h": 28, "hover_w": 236, "hover_h": 32,
-        "compact_w": 280, "compact_h": 34,
-        "meeting_w": 360, "meeting_h": 34,
-        "expanded_w": 460, "expanded_h": 310,
-    },
-    "medium": {
-        "idle_h": 30, "hover_w": 248, "hover_h": 34,
-        "compact_w": 340, "compact_h": 36,
-        "meeting_w": 430, "meeting_h": 36,
-        "expanded_w": 520, "expanded_h": 350,
-    },
-    "large": {
-        "idle_h": 32, "hover_w": 260, "hover_h": 36,
-        "compact_w": 420, "compact_h": 38,
-        "meeting_w": 540, "meeting_h": 38,
-        "expanded_w": 620, "expanded_h": 400,
-    },
-}
+DEFAULT_EXPANDED_W, DEFAULT_EXPANDED_H = 520, 350
+HOVER_IDLE_MIN_W = 240
+HOVER_COMPACT_MIN_W = 244
+HOVER_MEETING_MIN_W = 290
+RESIZE_EDGE_INNER_PX = 8      # draggable inner rim (plus SHADOW_PAD_X outside = 16 px grab zone)
 
 STATUS_COLORS = {
     "idle": "#636366",
@@ -927,9 +912,26 @@ class EloquentWidget(QWidget):
         self._active_speaker_id = ""
         self._overlap_flash_until = 0.0
         self._last_overlap_seen = False
-        _preset = self._island_preset()
-        self._expanded_w = _preset["expanded_w"]
-        self._expanded_h = _preset["expanded_h"]
+        self._island_w = normalize_island_width(
+            getattr(settings, "island_width", 0),
+            getattr(settings, "island_size", "medium"),
+        )
+        saved_exp = getattr(settings, "island_expanded", None)
+        if isinstance(saved_exp, (list, tuple)) and len(saved_exp) >= 2:
+            self._expanded_w = max(MIN_EXPANDED_W, int(saved_exp[0]))
+            self._expanded_h = max(MIN_EXPANDED_H, int(saved_exp[1]))
+        else:
+            self._expanded_w = DEFAULT_EXPANDED_W
+            self._expanded_h = DEFAULT_EXPANDED_H
+        self._resizing_edge = ""
+        self._hover_resize_edge = ""
+        self._resize_start_global: QPoint | None = None
+        self._resize_start_w = 0
+        self._resize_start_h = 0
+        self._resize_start_anchor_cx = 0
+        self._resize_centered = True
+        self._suppress_hover_until_leave = False
+        self._saved_preview_caption: tuple[str, str] | None = None
         self._anchor_cx = 0
         self._anchor_y = 8
         self._anim_rect_from = None
@@ -974,13 +976,18 @@ class EloquentWidget(QWidget):
         outer.setSpacing(0)
         self.card = QFrame(objectName="card")
         self.card.setLayoutDirection(Qt.LeftToRight)
+        self.card.setMouseTracking(True)
+        self.card.installEventFilter(self)
         outer.addWidget(self.card)
         self._card_layout = QVBoxLayout(self.card)
         self._card_layout.setContentsMargins(12, 5, 10, 5)
         self._card_layout.setSpacing(6)
 
         self.top_bar = QWidget()
-        top = QHBoxLayout(self.top_bar)
+        self.top_bar.setMouseTracking(True)
+        self.top_bar.installEventFilter(self)
+        self._top_layout = QHBoxLayout(self.top_bar)
+        top = self._top_layout
         top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(6)
         self.dot = StatusOrb()
@@ -993,6 +1000,9 @@ class EloquentWidget(QWidget):
         self.caption = _CaptionLabel(on_resize=self._render_caption, objectName="caption")
         self.waveform = AudioWaveform()
         self.waveform.hide()
+        for _w in (self.dot, self.brand_lbl, self.lang_pill, self.mode_pill, self.caption, self.waveform):
+            _w.setMouseTracking(True)
+            _w.installEventFilter(self)
         self.btn_pause = _PauseButton()
         self.btn_pause.clicked.connect(self._toggle_pause)
         self.btn_pause.hide()
@@ -1006,12 +1016,20 @@ class EloquentWidget(QWidget):
         self.btn_close.clicked.connect(self.quit)
 
         top.addWidget(self.dot, 0, Qt.AlignVCenter)
+        self._mini_spacer = QWidget()
+        self._mini_spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self._mini_spacer.setMouseTracking(True)
+        self._mini_spacer.installEventFilter(self)
+        self._mini_spacer.hide()
+        top.addWidget(self._mini_spacer)
         top.addWidget(self.brand_lbl, 0, Qt.AlignVCenter)
         top.addWidget(self.lang_pill, 0, Qt.AlignVCenter)
         top.addWidget(self.mode_pill, 0, Qt.AlignVCenter)
         top.addWidget(self.caption, 1, Qt.AlignVCenter)
         self._idle_spacer = QWidget()
         self._idle_spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self._idle_spacer.setMouseTracking(True)
+        self._idle_spacer.installEventFilter(self)
         self._idle_spacer.hide()
         top.addWidget(self._idle_spacer)
         top.addWidget(self.waveform, 0, Qt.AlignVCenter)
@@ -1023,6 +1041,8 @@ class EloquentWidget(QWidget):
         self._card_layout.addWidget(self.top_bar)
 
         self.panel = QWidget()
+        self.panel.setMouseTracking(True)
+        self.panel.installEventFilter(self)
         pv = QVBoxLayout(self.panel)
         pv.setContentsMargins(2, 4, 2, 4)
         pv.setSpacing(6)
@@ -1185,15 +1205,6 @@ class EloquentWidget(QWidget):
         self.act_audio = self.menu.addAction("Save audio recording")
         self.act_audio.setCheckable(True)
         self.act_audio.toggled.connect(self._set_audio)
-        self.size_menu = self.menu.addMenu("Island size")
-        self.size_group = QActionGroup(self)
-        self.size_actions: dict[str, QAction] = {}
-        for sz_key, sz_label in ISLAND_SIZES:
-            act = self.size_menu.addAction(sz_label)
-            act.setCheckable(True)
-            act.triggered.connect(lambda _chk=False, k=sz_key: self._set_island_size(k))
-            self.size_group.addAction(act)
-            self.size_actions[sz_key] = act
         self.act_top = self.menu.addAction("Always on top")
         self.act_top.setCheckable(True)
         self.act_top.toggled.connect(self._set_on_top)
@@ -1201,6 +1212,7 @@ class EloquentWidget(QWidget):
         self.menu.addAction("Open sessions folder", lambda: self._open(self.s.resolved_sessions_dir()))
         self.menu.addAction("Clear Ask AI memory", self._clear_compose_history)
         self.menu.addAction("Create shortcuts + launch hotkey", self._make_shortcut)
+        self.menu.addAction("Reset island size", self._reset_island_size)
         self.menu.addAction("Reset island position", self._reset_island_pos)
         self.menu.addAction("Minimize", self.showMinimized)
         self.menu.addSeparator()
@@ -1289,45 +1301,76 @@ class EloquentWidget(QWidget):
                 return True
         return False
 
-    def _island_preset(self) -> dict:
-        key = normalize_island_size(getattr(self.s, "island_size", "medium"))
-        return ISLAND_PRESETS[key]
+    @staticmethod
+    def _pill_height_for_width(w: int) -> int:
+        """Smoothly interpolate pill height (28..36 px) from custom pill width."""
+        t = max(0.0, min(1.0, (float(w) - 120.0) / 300.0))
+        return int(round(28.0 + 8.0 * t))
+
+    def _effective_hovered(self) -> bool:
+        return (self._hovered or self._menu_open) and not self._suppress_hover_until_leave
+
+    def _hover_min_width(self, mode: str) -> int:
+        if mode == "hover":
+            lang_w = self.lang_pill.sizeHint().width()
+            brand_w = self.brand_lbl.sizeHint().width()
+            return max(HOVER_IDLE_MIN_W, 16 + brand_w + lang_w + 156)
+        if mode == "active_compact":
+            return HOVER_COMPACT_MIN_W
+        if mode == "active_meeting":
+            return HOVER_MEETING_MIN_W
+        return HOVER_IDLE_MIN_W
 
     def _desired_island_spec(self) -> tuple[str, int, int]:
         geo = self._screen_geo()
         scr_w, scr_h = max(800, geo.width()), max(600, geo.height())
-        preset = self._island_preset()
         if self.panel.isVisible():
             ew = max(MIN_EXPANDED_W, min(self._expanded_w, int(scr_w * 0.86)))
             eh = max(MIN_EXPANDED_H, min(self._expanded_h, int(scr_h * 0.80)))
             return "expanded", ew, eh
+
+        user_w = max(ISLAND_MIN_W, min(int(self._island_w), int(scr_w * 0.72)))
+        pill_h = self._pill_height_for_width(user_w)
+        hovered = self._effective_hovered()
         st = self.engine.status
         mode = self.engine.session_mode
+
         if st == "loading":
-            return "toast", min(preset["compact_w"], int(scr_w * 0.44)), ISLAND_TOAST_H
+            lw = max(210, min(user_w, int(scr_w * 0.44)))
+            return "toast", lw, ISLAND_TOAST_H
+
         if st in ("listening", "paused", "stopping"):
             if mode in ("dictation", "compose"):
-                return "active_compact", min(preset["compact_w"], int(scr_w * 0.50)), preset["compact_h"]
-            return "active_meeting", min(preset["meeting_w"], int(scr_w * 0.62)), preset["meeting_h"]
+                if hovered:
+                    cw = min(max(user_w, HOVER_COMPACT_MIN_W), int(scr_w * 0.65))
+                    return "active_compact", cw, max(34, self._pill_height_for_width(cw))
+                return "active_compact", user_w, pill_h
+            if hovered:
+                mw = min(max(user_w, HOVER_MEETING_MIN_W), int(scr_w * 0.72))
+                return "active_meeting", mw, max(34, self._pill_height_for_width(mw))
+            return "active_meeting", user_w, pill_h
+
         if self._toast_active:
             fm = self.caption.fontMetrics()
             txt_w = fm.horizontalAdvance(self.caption_text or "")
             max_w = min(ISLAND_TOAST_MAX_W, int(scr_w * 0.38))
             return "toast", max(ISLAND_TOAST_MIN_W, min(max_w, txt_w + 46)), ISLAND_TOAST_H
-        if self._hovered or self._menu_open:
-            lang_w = self.lang_pill.sizeHint().width()
-            brand_w = self.brand_lbl.sizeHint().width()
-            hov_w = max(preset["hover_w"], 16 + brand_w + lang_w + 156)
-            return "hover", min(hov_w, int(scr_w * 0.36)), preset["hover_h"]
+
+        if hovered:
+            hov_min = self._hover_min_width("hover")
+            hov_w = max(hov_min, min(user_w, 320))
+            return "hover", min(hov_w, int(scr_w * 0.40)), max(32, self._pill_height_for_width(hov_w))
+
         lang_w = self.lang_pill.sizeHint().width()
         brand_w = self.brand_lbl.sizeHint().width()
-        idle_w = max(122, min(192, 16 + brand_w + lang_w + 38))
-        return "idle", idle_w, preset["idle_h"]
+        natural_idle_w = max(122, min(192, 16 + brand_w + lang_w + 38))
+        # Shrink idle right down to user's custom mini width when < natural idle width; stay sleek otherwise
+        idle_w = min(natural_idle_w, user_w)
+        idle_h = min(30, max(26, self._pill_height_for_width(idle_w)))
+        return "idle", idle_w, idle_h
 
-    def _sync_island(self, animate: bool = True):
-        mode, card_w, card_h = self._desired_island_spec()
-        prev_mode = self._island_mode
-        self._island_mode = mode
+    def _apply_bar_visibility(self, mode: str, card_w: int, *, preview_resize: bool = False):
+        """Show/hide top-bar elements cleanly for any pill width down to ISLAND_MIN_W (72 px)."""
         self._update_lang_pill()
         has_mode_pill = self._update_mode_pill()
 
@@ -1340,25 +1383,103 @@ class EloquentWidget(QWidget):
         is_paused = (self.engine.status == "paused")
         is_busy = self.engine.status in ("listening", "stopping", "loading")
         can_pause = (self.engine.status in ("listening", "paused") and self.engine.session_mode == "meeting")
-        show_active_btns = self._hovered or self._menu_open
+        show_active_btns = (not preview_resize) and self._effective_hovered()
 
-        # Configure clean tight inner padding for pill vs expanded card
+        # Responsive width tiers (unhovered or live-resize preview)
+        ultra_mini = (not is_exp) and (not is_toast) and (not is_hover) and (not show_active_btns) and (card_w < ISLAND_CAPTION_MIN_W)
+        show_caption_tier = (card_w >= ISLAND_CAPTION_MIN_W)
+        show_mode_tier = (
+            card_w >= (310 if show_active_btns else ISLAND_PILL_MIN_W)
+            or (
+                not show_active_btns
+                and card_w >= 210
+                and (is_paused or self.engine.session_mode in ("dictation", "compose")
+                     or time.monotonic() < self._overlap_flash_until)
+            )
+        )
+
+        # Configure clean inner padding & spacing proportional to pill width
         if is_exp:
             self._card_layout.setContentsMargins(12, 8, 12, 8)
+            self._top_layout.setSpacing(6)
+        elif ultra_mini:
+            self._card_layout.setContentsMargins(9, 3, 9, 3)
+            self._top_layout.setSpacing(4)
         elif is_idle:
             self._card_layout.setContentsMargins(10, 3, 10, 3)
+            self._top_layout.setSpacing(6)
         elif is_toast:
             self._card_layout.setContentsMargins(10, 4, 12, 4)
+            self._top_layout.setSpacing(6)
         elif (is_compact or is_meeting) and not show_active_btns and not is_paused:
             self._card_layout.setContentsMargins(11, 4, 11, 4)
+            self._top_layout.setSpacing(6)
         else:
             self._card_layout.setContentsMargins(11, 4, 8, 4)
+            self._top_layout.setSpacing(5 if card_w < 300 else 6)
 
-        self.brand_lbl.setVisible(is_idle or is_hover)
-        self.lang_pill.setVisible(is_idle or is_hover or (is_exp and not has_mode_pill))
-        self.mode_pill.setVisible(has_mode_pill and (is_compact or is_meeting or is_exp))
-        self.caption.setVisible(is_toast or is_compact or is_meeting or is_exp)
-        self._idle_spacer.setVisible(is_idle or is_hover)
+        if preview_resize and not is_exp:
+            # Live drag preview: show exact resting appearance (mini signal pill below 160 px, captions above)
+            show_preview_cap = show_caption_tier
+            self._mini_spacer.setVisible(False)
+            self.brand_lbl.setVisible(False)
+            self.lang_pill.setVisible(False)
+            self.mode_pill.setVisible(has_mode_pill and show_mode_tier and (is_compact or is_meeting))
+            self.caption.setVisible(show_preview_cap)
+            self._idle_spacer.setVisible(not show_preview_cap)
+            self.waveform.setVisible(True)
+            self.btn_pause.setVisible(False)
+            self.btn_toggle.setVisible(False)
+            self.btn_expand.setVisible(False)
+            self.btn_menu.setVisible(False)
+            self.btn_close.setVisible(False)
+            return
+
+        if is_idle:
+            lang_w = self.lang_pill.sizeHint().width()
+            brand_w = self.brand_lbl.sizeHint().width()
+            brand_fits = card_w >= (18 + 16 + brand_w + lang_w + 18)
+            lang_fits = card_w >= (18 + 16 + lang_w + 10)
+            self._mini_spacer.setVisible((not brand_fits) and lang_fits)
+            self.brand_lbl.setVisible(brand_fits)
+            self.lang_pill.setVisible(lang_fits)
+            self.mode_pill.setVisible(False)
+            self.caption.setVisible(False)
+            self._idle_spacer.setVisible(brand_fits)
+            self.waveform.setVisible(False)
+            self.btn_pause.setVisible(False)
+            self.btn_toggle.setVisible(False)
+            self.btn_expand.setVisible(False)
+            self.btn_menu.setVisible(False)
+            self.btn_close.setVisible(False)
+            return
+
+        if ultra_mini and (is_compact or is_meeting):
+            # Ultra-compact bare-minimum active pill: pulsing orb + live waveform signal (or resume cue if paused)
+            self._mini_spacer.setVisible(False)
+            self.brand_lbl.setVisible(False)
+            self.lang_pill.setVisible(False)
+            self.mode_pill.setVisible(is_paused and card_w >= 118)
+            self.caption.setVisible(False)
+            self._idle_spacer.setVisible(True)
+            self.waveform.setVisible(is_busy and not is_paused)
+            self.btn_pause.setVisible(is_paused and can_pause)
+            self.btn_toggle.setVisible(False)
+            self.btn_expand.setVisible(False)
+            self.btn_menu.setVisible(False)
+            self.btn_close.setVisible(False)
+            return
+
+        self._mini_spacer.setVisible(False)
+        self.brand_lbl.setVisible(is_hover)
+        self.lang_pill.setVisible(is_hover or (is_exp and not has_mode_pill))
+        self.mode_pill.setVisible(
+            has_mode_pill and (is_exp or ((is_compact or is_meeting) and show_mode_tier))
+        )
+        self.caption.setVisible(
+            is_toast or is_exp or ((is_compact or is_meeting) and (show_caption_tier or show_active_btns))
+        )
+        self._idle_spacer.setVisible(is_hover)
         show_wave = is_busy and (
             is_exp
             or self.engine.status == "loading"
@@ -1366,11 +1487,24 @@ class EloquentWidget(QWidget):
         )
         self.waveform.setVisible(show_wave)
         self.btn_pause.setVisible(can_pause and (is_exp or is_paused or (is_meeting and show_active_btns)))
-        self.btn_toggle.setVisible(is_hover or is_exp or is_paused or ((is_compact or is_meeting) and show_active_btns))
+        self.btn_toggle.setVisible(
+            is_hover or is_exp
+            or (is_paused and card_w >= 160)
+            or ((is_compact or is_meeting) and show_active_btns)
+        )
         self.btn_expand.setVisible(is_hover or is_exp or (is_meeting and show_active_btns))
         self.btn_menu.setVisible(is_hover or is_exp or (is_meeting and show_active_btns))
         self.btn_close.setVisible(is_hover or is_exp)
         self.btn_expand.setText("⤡" if is_exp else "⤢")
+
+    def _sync_island(self, animate: bool = True):
+        if self._resizing_edge:
+            return
+        mode, card_w, card_h = self._desired_island_spec()
+        prev_mode = self._island_mode
+        self._island_mode = mode
+        is_exp = (mode == "expanded")
+        self._apply_bar_visibility(mode, card_w, preview_resize=False)
 
         target = self._target_window_rect(card_w, card_h)
         cur = self.geometry()
@@ -1410,7 +1544,8 @@ class EloquentWidget(QWidget):
         if self._anim_rect_from is None or self._anim_rect_to is None:
             return
         r0, r1 = self._anim_rect_from, self._anim_rect_to
-        w = max(92, int(round(r0.width() + (r1.width() - r0.width()) * t)))
+        min_win_w = ISLAND_MIN_W + 2 * SHADOW_PAD_X
+        w = max(min_win_w, int(round(r0.width() + (r1.width() - r0.width()) * t)))
         h = max(36, int(round(r0.height() + (r1.height() - r0.height()) * t)))
         x = int(round(self._anchor_cx - w / 2.0))
         y = int(round(r0.y() + (r1.y() - r0.y()) * t))
@@ -1470,6 +1605,22 @@ class EloquentWidget(QWidget):
         # Clean minimalist 1px monochrome hairline
         p.setPen(QPen(self._rim_accent_color(), 1.0))
         p.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), max(1.0, radius - 0.5), max(1.0, radius - 0.5))
+
+        # Subtle monochrome edge-resize cue only while hovering or dragging a resize edge
+        active_edge = self._resizing_edge or self._hover_resize_edge
+        if active_edge:
+            p.setPen(Qt.NoPen)
+            alpha = 165 if self._resizing_edge else 95
+            p.setBrush(QColor(255, 255, 255, alpha))
+            if "left" in active_edge:
+                gh = min(13.0, card.height() * 0.40)
+                p.drawRoundedRect(QRectF(card.left() + 2.5, card.center().y() - gh / 2.0, 2.0, gh), 1.0, 1.0)
+            if "right" in active_edge:
+                gh = min(13.0, card.height() * 0.40)
+                p.drawRoundedRect(QRectF(card.right() - 4.5, card.center().y() - gh / 2.0, 2.0, gh), 1.0, 1.0)
+            if "bottom" in active_edge:
+                gw = min(36.0, card.width() * 0.16)
+                p.drawRoundedRect(QRectF(card.center().x() - gw / 2.0, card.bottom() - 5.0, gw, 2.0), 1.0, 1.0)
 
     def _refresh_active_speaker(self):
         snap = self.engine.state.snapshot()
@@ -2504,11 +2655,6 @@ class EloquentWidget(QWidget):
         self.act_denoise.blockSignals(True)
         self.act_denoise.setChecked(bool(getattr(self.s, "mic_denoise", False)))
         self.act_denoise.blockSignals(False)
-        cur_sz = normalize_island_size(getattr(self.s, "island_size", "medium"))
-        for k, act in self.size_actions.items():
-            act.blockSignals(True)
-            act.setChecked(k == cur_sz)
-            act.blockSignals(False)
         self.act_top.blockSignals(True)
         self.act_top.setChecked(self.s.always_on_top)
         self.act_top.blockSignals(False)
@@ -2538,13 +2684,14 @@ class EloquentWidget(QWidget):
         self._caption(f"Max speakers set to {lbl}", "hint")
         self.caption_reset.start()
 
-    def _set_island_size(self, size_key: str):
-        sz = normalize_island_size(size_key)
-        self.s.island_size = sz
+    def _reset_island_size(self):
+        self._island_w = ISLAND_DEFAULT_W
+        self._expanded_w = DEFAULT_EXPANDED_W
+        self._expanded_h = DEFAULT_EXPANDED_H
+        self.s.island_width = ISLAND_DEFAULT_W
+        self.s.island_expanded = [DEFAULT_EXPANDED_W, DEFAULT_EXPANDED_H]
         self.s.save()
-        preset = self._island_preset()
-        self._expanded_w = preset["expanded_w"]
-        self._expanded_h = preset["expanded_h"]
+        self._suppress_hover_until_leave = False
         self._sync_island(animate=True)
 
     def _set_audio(self, on):
@@ -2595,17 +2742,18 @@ class EloquentWidget(QWidget):
     def open_settings(self, first_run=False):
         old_active = self.s.resolved_speech_language() if hasattr(self.s, "resolved_speech_language") else "parakeet"
         old_saved = normalize_speech_language(getattr(self.s, "speech_language", "parakeet"))
-        old_size = normalize_island_size(getattr(self.s, "island_size", "medium"))
+        old_width = normalize_island_width(getattr(self.s, "island_width", 0), getattr(self.s, "island_size", "medium"))
         dlg = SettingsDialog(self.s, self, first_run=first_run,
                              speech_busy=(self.engine.busy or self.engine.status == "loading"))
         dlg.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         if dlg.exec():
             if normalize_speech_language(self.s.speech_language) != old_saved and hasattr(self.s, "set_active_speech_language"):
                 self.s.set_active_speech_language(None)
-            if normalize_island_size(getattr(self.s, "island_size", "medium")) != old_size:
-                preset = self._island_preset()
-                self._expanded_w = preset["expanded_w"]
-                self._expanded_h = preset["expanded_h"]
+            new_width = normalize_island_width(getattr(self.s, "island_width", 0), getattr(self.s, "island_size", "medium"))
+            if new_width != old_width:
+                self._island_w = new_width
+                self._suppress_hover_until_leave = False
+                self._sync_island(animate=True)
             new_active = self.s.resolved_speech_language() if hasattr(self.s, "resolved_speech_language") else "parakeet"
             hk_ok = self.register_hotkey()
             self.engine.refresh_provider()
@@ -2708,7 +2856,188 @@ class EloquentWidget(QWidget):
             pass
         return super().nativeEvent(eventType, message)
 
-    # -- window behaviour ---------------------------------------------------------
+    # -- window behaviour & dynamic edge resizing ---------------------------------
+    def _hit_resize_edge(self, pos: QPoint) -> str:
+        """Return active resize edge ('left', 'right', 'bottom', 'bottom-left', 'bottom-right') or ''."""
+        w, h = self.width(), self.height()
+        x, y = pos.x(), pos.y()
+        left_lim = SHADOW_PAD_X + RESIZE_EDGE_INNER_PX
+        right_lim = w - SHADOW_PAD_X - RESIZE_EDGE_INNER_PX
+        if self.panel.isVisible():
+            bot_lim = h - SHADOW_PAD_BOT - RESIZE_EDGE_INNER_PX
+            on_l = x <= left_lim
+            on_r = x >= right_lim
+            on_b = y >= bot_lim
+            if on_b and on_l:
+                return "bottom-left"
+            if on_b and on_r:
+                return "bottom-right"
+            if on_b:
+                return "bottom"
+            if on_l:
+                return "left"
+            if on_r:
+                return "right"
+            return ""
+        # Pill mode: smooth horizontal drag on left or right rim
+        if x <= left_lim:
+            return "left"
+        if x >= right_lim:
+            return "right"
+        return ""
+
+    def _cursor_for_edge(self, edge: str):
+        if edge in ("left", "right"):
+            return Qt.SizeHorCursor
+        if edge == "bottom":
+            return Qt.SizeVerCursor
+        if edge == "bottom-right":
+            return Qt.SizeFDiagCursor
+        if edge == "bottom-left":
+            return Qt.SizeBDiagCursor
+        return None
+
+    def _set_hover_resize_edge(self, edge: str):
+        if edge != self._hover_resize_edge:
+            self._hover_resize_edge = edge
+            cur = self._cursor_for_edge(edge)
+            if cur is not None:
+                self.setCursor(cur)
+                self.card.setCursor(cur)
+                self.top_bar.setCursor(cur)
+            else:
+                self.unsetCursor()
+                self.card.unsetCursor()
+                self.top_bar.unsetCursor()
+            self.update()
+
+    def _begin_resize(self, edge: str, gpos: QPoint):
+        self._morph_anim.stop()
+        self._leave_timer.stop()
+        self._resizing_edge = edge
+        self._set_hover_resize_edge(edge)
+        self._resize_start_global = QPoint(gpos)
+        self._resize_start_w = max(ISLAND_MIN_W, self.width() - 2 * SHADOW_PAD_X)
+        self._resize_start_h = max(26, self.height() - SHADOW_PAD_TOP - SHADOW_PAD_BOT)
+        self._resize_start_anchor_cx = self._anchor_cx
+        geo = self._screen_geo()
+        self._resize_centered = (abs(self._anchor_cx - geo.center().x()) <= 48)
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
+        if not self.panel.isVisible():
+            self._saved_preview_caption = (self.caption_text, self.caption_kind)
+            self._apply_live_pill_resize(self._resize_start_w)
+
+    def _apply_live_pill_resize(self, card_w: int):
+        card_h = self._pill_height_for_width(card_w)
+        rect = self._target_window_rect(card_w, card_h)
+        mode = self._island_mode if self._island_mode in ("active_compact", "active_meeting") else "active_meeting"
+        if self.engine.status == "idle" and card_w >= ISLAND_CAPTION_MIN_W:
+            self.caption_text = f"Live captions · {card_w} px"
+            self.caption_kind = "hint"
+            self.caption.setProperty("kind", "hint")
+            self.caption.style().unpolish(self.caption)
+            self.caption.style().polish(self.caption)
+        self._apply_bar_visibility(mode, card_w, preview_resize=True)
+        self.setGeometry(rect)
+        self._render_caption()
+        self.update()
+
+    def _update_resize(self, gpos: QPoint):
+        if not self._resizing_edge or self._resize_start_global is None:
+            return
+        geo = self._screen_geo()
+        scr_w, scr_h = max(800, geo.width()), max(600, geo.height())
+        dx = gpos.x() - self._resize_start_global.x()
+        dy = gpos.y() - self._resize_start_global.y()
+        edge = self._resizing_edge
+
+        if self.panel.isVisible():
+            max_ew = int(scr_w * 0.86)
+            max_eh = int(scr_h * 0.80)
+            new_w = self._resize_start_w
+            new_h = self._resize_start_h
+            if "right" in edge:
+                new_w = self._resize_start_w + (2 * dx if self._resize_centered else dx)
+            elif "left" in edge:
+                new_w = self._resize_start_w + (-2 * dx if self._resize_centered else -dx)
+            if "bottom" in edge:
+                new_h = self._resize_start_h + dy
+            new_w = max(MIN_EXPANDED_W, min(max_ew, int(round(new_w))))
+            new_h = max(MIN_EXPANDED_H, min(max_eh, int(round(new_h))))
+            if not self._resize_centered and ("left" in edge or "right" in edge):
+                eff = new_w - self._resize_start_w
+                self._anchor_cx = int(round(self._resize_start_anchor_cx + (eff / 2.0 if "right" in edge else -eff / 2.0)))
+            self._expanded_w = new_w
+            self._expanded_h = new_h
+            self.setGeometry(self._target_window_rect(new_w, new_h))
+            self._render_caption()
+            self.update()
+            return
+
+        max_pw = min(ISLAND_MAX_W, int(scr_w * 0.72))
+        if self._resize_centered:
+            raw_w = self._resize_start_w + (2 * dx if edge == "right" else -2 * dx)
+        else:
+            raw_w = self._resize_start_w + (dx if edge == "right" else -dx)
+        new_w = max(ISLAND_MIN_W, min(max_pw, int(round(raw_w))))
+        if not self._resize_centered:
+            eff = new_w - self._resize_start_w
+            self._anchor_cx = int(round(self._resize_start_anchor_cx + (eff / 2.0 if edge == "right" else -eff / 2.0)))
+        self._island_w = new_w
+        self._apply_live_pill_resize(new_w)
+
+    def _end_resize(self):
+        was_expanded = self.panel.isVisible()
+        self._resizing_edge = ""
+        self._resize_start_global = None
+        if self._saved_preview_caption is not None:
+            txt, kind = self._saved_preview_caption
+            self._saved_preview_caption = None
+            self.caption_text, self.caption_kind = txt, kind
+            self.caption.setProperty("kind", kind)
+            self.caption.style().unpolish(self.caption)
+            self.caption.style().polish(self.caption)
+
+        self.s.island_width = int(self._island_w)
+        self.s.island_expanded = [int(self._expanded_w), int(self._expanded_h)]
+        self.s.widget_pos = [int(self._anchor_cx), int(self._anchor_y), "island"]
+        self.s.save()
+
+        # When shrinking a pill below hover-minimum, keep the chosen resting look until mouse leaves
+        # so the user immediately sees their new compact size instead of it popping back open.
+        animate_after = was_expanded
+        if not was_expanded:
+            hov_floor = self._hover_min_width(
+                "active_meeting" if self.engine.status in ("listening", "paused", "stopping") else "hover"
+            )
+            if self._island_w < hov_floor:
+                self._suppress_hover_until_leave = True
+            else:
+                animate_after = True
+        self._set_hover_resize_edge("")
+        self._sync_island(animate=animate_after)
+
+    def eventFilter(self, obj, event):
+        et = event.type()
+        if et == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            lpos = self.mapFromGlobal(event.globalPosition().toPoint())
+            edge = self._hit_resize_edge(lpos)
+            if edge:
+                self._begin_resize(edge, event.globalPosition().toPoint())
+                return True
+        elif et == QEvent.MouseMove:
+            if self._resizing_edge:
+                self._update_resize(event.globalPosition().toPoint())
+                return True
+            if self.drag_offset is None and not (event.buttons() & Qt.LeftButton):
+                lpos = self.mapFromGlobal(event.globalPosition().toPoint())
+                self._set_hover_resize_edge(self._hit_resize_edge(lpos))
+        elif et == QEvent.MouseButtonRelease and self._resizing_edge:
+            self._end_resize()
+            return True
+        return super().eventFilter(obj, event)
+
     def enterEvent(self, e):
         super().enterEvent(e)
         self._leave_timer.stop()
@@ -2718,38 +3047,55 @@ class EloquentWidget(QWidget):
 
     def leaveEvent(self, e):
         super().leaveEvent(e)
-        if not self._menu_open:
+        if not self._resizing_edge:
+            self._set_hover_resize_edge("")
+            if self._suppress_hover_until_leave:
+                self._suppress_hover_until_leave = False
+                self._hovered = False
+        if not self._menu_open and not self._resizing_edge:
             self._leave_timer.start()
 
     def _on_leave_timeout(self):
-        if self._menu_open or self.drag_offset is not None:
+        if self._menu_open or self.drag_offset is not None or self._resizing_edge:
             return
         if self.rect().contains(self.mapFromGlobal(QCursor.pos())):
             return
+        self._suppress_hover_until_leave = False
+        self._set_hover_resize_edge("")
         if self._hovered:
             self._hovered = False
             self._sync_island(animate=True)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        if self.panel.isVisible() and self._morph_anim.state() != QVariantAnimation.Running:
+        if self.panel.isVisible() and self._morph_anim.state() != QVariantAnimation.Running and not self._resizing_edge:
             self._expanded_w = max(MIN_EXPANDED_W, self.width() - 2 * SHADOW_PAD_X)
             self._expanded_h = max(MIN_EXPANDED_H, self.height() - SHADOW_PAD_TOP - SHADOW_PAD_BOT)
         self._render_caption()
 
     def _save_island_pos(self):
         self.s.widget_pos = [int(self._anchor_cx), int(self._anchor_y), "island"]
+        self.s.island_width = int(self._island_w)
+        self.s.island_expanded = [int(self._expanded_w), int(self._expanded_h)]
         self.s.save()
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
-            self._press_global = e.globalPosition().toPoint()
+            gpos = e.globalPosition().toPoint()
+            edge = self._hit_resize_edge(self.mapFromGlobal(gpos))
+            if edge:
+                self._begin_resize(edge, gpos)
+                return
+            self._press_global = gpos
             self._drag_moved = False
             self.drag_offset = self._press_global - self.frameGeometry().topLeft()
 
     def mouseMoveEvent(self, e):
+        gpos = e.globalPosition().toPoint()
+        if self._resizing_edge and e.buttons() & Qt.LeftButton:
+            self._update_resize(gpos)
+            return
         if self.drag_offset is not None and e.buttons() & Qt.LeftButton:
-            gpos = e.globalPosition().toPoint()
             if self._press_global is not None and (gpos - self._press_global).manhattanLength() >= 5:
                 self._drag_moved = True
             nx, ny = gpos.x() - self.drag_offset.x(), gpos.y() - self.drag_offset.y()
@@ -2766,8 +3112,13 @@ class EloquentWidget(QWidget):
             self.move(nx, ny)
             self._anchor_cx = cx
             self._anchor_y = top_y
+            return
+        self._set_hover_resize_edge(self._hit_resize_edge(self.mapFromGlobal(gpos)))
 
     def mouseReleaseEvent(self, e):
+        if self._resizing_edge:
+            self._end_resize()
+            return
         if self.drag_offset is not None:
             moved = self._drag_moved
             self.drag_offset = None
