@@ -114,6 +114,7 @@ class Engine:
         self.vad_path = None
         self._denoiser_path: Optional[Path] = None
         self._denoiser_lock = threading.Lock()
+        self._asr_lock = threading.Lock()
         self.extractor = None
         self.segmenter = None
         self._segmenter_tried = False
@@ -413,6 +414,7 @@ class Engine:
             segmenter=self.segmenter,
             on_segment_audio=self._on_diarizer_segment_audio,
             preserve_overlap_zones=(normalize_overlap_mode(getattr(s, "overlap_mode", "off")) != "off"),
+            on_redecode=(None if arabic else self._redecode_for_diarizer),
         ) if (use_diar and self.extractor is not None) else None
         if self.diarizer is not None:
             self.diarizer.start()
@@ -478,6 +480,8 @@ class Engine:
             return False
         self._active_sec = self._active_elapsed()
         self._paused.set()
+        if self.diarizer is not None:
+            self.diarizer.reset_redecode_history()
         self.level = 0.0
         self._set_status("paused")
         return True
@@ -724,37 +728,38 @@ class Engine:
                 tail = level_speech_segment(tail)
             t_dec = time.monotonic()
             try:
-                if supports_words and len(tail) > int(4.4 * SAMPLE_RATE):
-                    tail_raw, pwords = transcribe_detailed(self.recognizer, tail)
-                    tail_dur = len(tail) / SAMPLE_RATE
-                    cut_idx = None
-                    for wi in range(len(pwords) - 1, -1, -1):
-                        if pwords[wi]["t1"] <= tail_dur - 1.8:
-                            if wi + 1 < len(pwords) and (pwords[wi + 1]["t0"] - pwords[wi]["t1"]) >= 0.06:
-                                cut_idx = wi
-                                break
-                            if cut_idx is None:
-                                cut_idx = wi
-                    if cut_idx is not None:
-                        committed = " ".join(w["w"] for w in pwords[:cut_idx + 1]).strip()
-                        rest = " ".join(w["w"] for w in pwords[cut_idx + 1:]).strip()
-                        if committed:
-                            pipe.partial_prefix_text = f"{pipe.partial_prefix_text} {committed}".strip()
-                        t_adv = float(pwords[cut_idx]["t1"])
-                        if cut_idx + 1 < len(pwords):
-                            gap = float(pwords[cut_idx + 1]["t0"]) - t_adv
-                            t_adv = t_adv + min(0.03, 0.5 * max(0.0, gap))
-                        pipe.partial_cut += min(len(tail), max(0, int(t_adv * SAMPLE_RATE)))
-                        text = f"{pipe.partial_prefix_text} {rest}".strip()
-                    elif pwords:
-                        text = f"{pipe.partial_prefix_text} {' '.join(w['w'] for w in pwords)}".strip()
+                with self._asr_lock:
+                    if supports_words and len(tail) > int(4.4 * SAMPLE_RATE):
+                        tail_raw, pwords = transcribe_detailed(self.recognizer, tail)
+                        tail_dur = len(tail) / SAMPLE_RATE
+                        cut_idx = None
+                        for wi in range(len(pwords) - 1, -1, -1):
+                            if pwords[wi]["t1"] <= tail_dur - 1.8:
+                                if wi + 1 < len(pwords) and (pwords[wi + 1]["t0"] - pwords[wi]["t1"]) >= 0.06:
+                                    cut_idx = wi
+                                    break
+                                if cut_idx is None:
+                                    cut_idx = wi
+                        if cut_idx is not None:
+                            committed = " ".join(w["w"] for w in pwords[:cut_idx + 1]).strip()
+                            rest = " ".join(w["w"] for w in pwords[cut_idx + 1:]).strip()
+                            if committed:
+                                pipe.partial_prefix_text = f"{pipe.partial_prefix_text} {committed}".strip()
+                            t_adv = float(pwords[cut_idx]["t1"])
+                            if cut_idx + 1 < len(pwords):
+                                gap = float(pwords[cut_idx + 1]["t0"]) - t_adv
+                                t_adv = t_adv + min(0.03, 0.5 * max(0.0, gap))
+                            pipe.partial_cut += min(len(tail), max(0, int(t_adv * SAMPLE_RATE)))
+                            text = f"{pipe.partial_prefix_text} {rest}".strip()
+                        elif pwords:
+                            text = f"{pipe.partial_prefix_text} {' '.join(w['w'] for w in pwords)}".strip()
+                        else:
+                            text = f"{pipe.partial_prefix_text} {tail_raw}".strip()
                     else:
-                        text = f"{pipe.partial_prefix_text} {tail_raw}".strip()
-                else:
-                    if len(tail) > pipe.max_samples:
-                        tail = tail[-pipe.max_samples:]
-                    tail_text = transcribe(self.recognizer, tail)
-                    text = f"{pipe.partial_prefix_text} {tail_text}".strip()
+                        if len(tail) > pipe.max_samples:
+                            tail = tail[-pipe.max_samples:]
+                        tail_text = transcribe(self.recognizer, tail)
+                        text = f"{pipe.partial_prefix_text} {tail_text}".strip()
                 pipe.last_partial_dt = time.monotonic() - t_dec
                 if text and text != pipe.last_partial:
                     pipe.last_partial = text
@@ -763,6 +768,19 @@ class Engine:
                 self.log(f"[asr] partial skipped: {type(e).__name__}: {e}", "warn")
 
         self._drain_pipe(pipe, elapsed)
+
+    def _redecode_for_diarizer(self, samples: np.ndarray) -> Optional[tuple[str, list[dict]]]:
+        """Background same-speaker re-decode (non-blocking if live ASR is busy)."""
+        rec = self.recognizer
+        if rec is None or self._stop.is_set() or self._paused.is_set():
+            return None
+        if not self._asr_lock.acquire(timeout=0.05):
+            return None
+        try:
+            seg = level_speech_segment(samples)
+            return transcribe_detailed(rec, seg)
+        finally:
+            self._asr_lock.release()
 
     def _drain_pipe(self, pipe: _StreamPipe, elapsed):
         """Transcribe every finished utterance on a pipe and route to State (+ Diarizer if applicable)."""
@@ -780,7 +798,8 @@ class Engine:
                 continue
             t1 = time.time()
             try:
-                text, words = transcribe_detailed(self.recognizer, seg)
+                with self._asr_lock:
+                    text, words = transcribe_detailed(self.recognizer, seg)
             except Exception as e:
                 self.log(f"[asr] segment skipped: {type(e).__name__}: {e}", "warn")
                 text, words = "", []
@@ -1095,18 +1114,38 @@ class Engine:
         diar = self.diarizer
         if diar is not None:
             mapping, remapped = diar.set_max_speakers(cap, old_names=old_names)
+            active = diar.active_speakers()
+            id_remap = diar.last_id_remap()
             if mapping:
-                self.state.apply_cluster_remap(mapping, remapped, id_remap=diar.last_id_remap())
+                self.state.apply_cluster_remap(
+                    mapping, remapped, id_remap=id_remap,
+                    max_speakers=cap, allowed_speakers=active,
+                )
+                self._sync_session_files()
+                return True
+            if cap >= 2 and self.state.enforce_max_speakers(cap, allowed_speakers=active, id_remap=id_remap):
                 self._sync_session_files()
                 return True
             return False
         cl = self._last_clusterer
         if cl is not None:
             mapping, remapped = cl.set_max_speakers(cap, old_names=old_names)
+            active = cl.active_speakers()
+            id_remap = cl.last_id_remap
             if mapping:
-                self.state.apply_cluster_remap(mapping, remapped, id_remap=cl.last_id_remap)
+                self.state.apply_cluster_remap(
+                    mapping, remapped, id_remap=id_remap,
+                    max_speakers=cap, allowed_speakers=active,
+                )
                 self._sync_session_files()
                 return True
+            if cap >= 2 and self.state.enforce_max_speakers(cap, allowed_speakers=active, id_remap=id_remap):
+                self._sync_session_files()
+                return True
+            return False
+        if cap >= 2 and self.state.enforce_max_speakers(cap):
+            self._sync_session_files()
+            return True
         return False
 
     def apply_speaker_actions(self, renames: dict[str, str],
@@ -1373,6 +1412,9 @@ class Engine:
                 solo_cid = cand_cid
         known_speakers = [(cid, disp) for cid, disp in self.state.speakers() if cid != solo_cid]
 
+        raw_cap = int(getattr(self.settings, "max_speakers", 0) or 0)
+        max_spk_cap = raw_cap if raw_cap >= 2 else 0
+
         try:
             separated = provider.separate_overlap(
                 clip_info["samples"],
@@ -1384,6 +1426,7 @@ class Engine:
                 default_speaker=prev_spk or (def_spk if def_spk != solo_cid else ""),
                 prev_speaker=prev_spk,
                 next_speaker_num=next_spk_num,
+                max_speakers=max_spk_cap,
                 custom_vocabulary=getattr(self.settings, "custom_vocabulary", ""),
                 speech_language=self.settings.resolved_speech_language(),
             )
@@ -1409,12 +1452,38 @@ class Engine:
             self._emit("overlap_error", (turn_id, "Could not separate voices from this clip", auto))
             return
 
+        # Guard against in-flight race if the user lowered max_speakers while Gemini Audio was running
+        cur_raw_cap = int(getattr(self.settings, "max_speakers", 0) or 0)
+        cur_cap = cur_raw_cap if cur_raw_cap >= 2 else 0
+        if cur_cap >= 2:
+            cur_diar = self.diarizer
+            if cur_diar is not None:
+                active_allowed = cur_diar.active_speakers()[:cur_cap]
+                cur_id_remap = cur_diar.last_id_remap()
+            elif self._last_clusterer is not None:
+                active_allowed = self._last_clusterer.active_speakers()[:cur_cap]
+                cur_id_remap = self._last_clusterer.last_id_remap
+            else:
+                active_allowed = [cid for cid, _ in self.state.speakers()[:cur_cap]]
+                cur_id_remap = {}
+            allowed_set = set(active_allowed)
+            for item in separated:
+                sp = item.get("speaker", "")
+                if sp and allowed_set and sp not in allowed_set:
+                    mapped = cur_id_remap.get(sp, "")
+                    if mapped in allowed_set:
+                        item["speaker"] = mapped
+                    elif len(allowed_set) >= cur_cap or (sp.startswith("Speaker ") and sp[8:].strip().isdigit() and int(sp[8:].strip()) > cur_cap):
+                        item["speaker"] = active_allowed[0]
+
         if self.state.apply_overlap_resolution(turn_id, separated):
             # Drop the contaminated mixed-overlap voiceprint from clusterer so it never reserves a phantom ID
             if self.diarizer is not None:
                 self.diarizer.discard_resolved_turn(turn_id)
             elif self._last_clusterer is not None:
                 self._last_clusterer.discard_turn(turn_id)
+            if cur_cap >= 2:
+                self.state.enforce_max_speakers(cur_cap, allowed_speakers=active_allowed, id_remap=cur_id_remap)
             self._sync_session_files()
             self.log(
                 f"[overlap-audio] separated turn #{turn_id} into {len(separated)} turn(s) via {provider.last_model}"

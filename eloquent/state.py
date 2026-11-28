@@ -106,6 +106,43 @@ class State:
         self.emit("segment", dict(info, id=tid, text=text, t=stamp))
         return tid
 
+    def has_loose_pair(self, tid_a: int, tid_b: int) -> bool:
+        """Return True iff *tid_a* and *tid_b* are still adjacent un-flushed items in ``loose``."""
+        with self.lock:
+            for i in range(len(self.loose) - 1):
+                if self.loose[i]["id"] == tid_a and self.loose[i + 1]["id"] == tid_b:
+                    return True
+        return False
+
+    def merge_loose_turns(self, tid_a: int, tid_b: int, merged_text: str) -> bool:
+        """Merge two adjacent un-flushed ``loose`` turns into one re-decoded turn.
+
+        Never touches already-flushed paragraphs (zero race conditions with Cleaner).
+        Returns True if the pair was still adjacent in ``loose`` and merged cleanly.
+        """
+        txt = (merged_text or "").strip()
+        if not txt:
+            return False
+        with self.lock:
+            idx = None
+            for i in range(len(self.loose) - 1):
+                if self.loose[i]["id"] == tid_a and self.loose[i + 1]["id"] == tid_b:
+                    idx = i
+                    break
+            if idx is None:
+                return False
+            a = self.loose[idx]
+            b = self.loose[idx + 1]
+            merged = dict(a)
+            merged["text"] = txt
+            merged["ts"] = b["ts"]
+            merged["spk_ready"] = True
+            merged["overlap"] = bool(a.get("overlap") or b.get("overlap"))
+            self.loose[idx:idx + 2] = [merged]
+            self.rev += 1
+        self.emit("speakers", tid_a)
+        return True
+
     # -- diarizer side ----------------------------------------------------
     def apply_diarization(self, seg_id: int, parts: list[tuple[int, str, float, str, str]],
                           mapping: dict[int, str],
@@ -291,23 +328,179 @@ class State:
         with self.lock:
             return dict(self.speaker_names)
 
+    def _enforce_max_speakers_locked(self, max_speakers: int,
+                                     allowed_speakers: Optional[list[str]] = None,
+                                     id_remap: Optional[dict[str, str]] = None) -> bool:
+        """Ensure State holds at most *max_speakers* distinct speakers, all within Speaker 1..K."""
+        cap = int(max_speakers) if int(max_speakers or 0) >= 2 else 0
+        if cap < 2:
+            return False
+
+        counts: dict[str, int] = {}
+        for x in self.loose:
+            sp = x.get("speaker", "")
+            if sp:
+                counts[sp] = counts.get(sp, 0) + 1
+        for p in self.paragraphs:
+            segs = p.get("segs")
+            if segs:
+                for it in segs:
+                    sp = it.get("speaker", "")
+                    if sp:
+                        counts[sp] = counts.get(sp, 0) + 1
+            else:
+                sp = p.get("speaker", "")
+                if sp:
+                    counts[sp] = counts.get(sp, 0) + 1
+        if not counts:
+            return False
+
+        def _num_of(cid: str) -> int:
+            k0, k1, _ = self._spk_sort_key(cid)
+            return k1 if k0 == 0 else 10**9
+
+        # Build the target allowed speaker set (clusterer's active speakers first, then remaining State speakers up to cap)
+        allowed: list[str] = []
+        for cid in (allowed_speakers or ()):
+            if cid and cid not in allowed:
+                allowed.append(cid)
+            if len(allowed) >= cap:
+                break
+
+        comp_map: dict[str, str] = {}
+        if len(allowed) < cap:
+            extras = [c for c in counts if c not in allowed]
+            extras.sort(key=lambda c: (
+                1 if c in self.speaker_names else 0,
+                1 if _num_of(c) <= cap else 0,
+                counts[c],
+                -_num_of(c),
+            ), reverse=True)
+            for cid in extras:
+                if len(allowed) >= cap:
+                    break
+                num = _num_of(cid)
+                if cap < num < 10**8:
+                    k = 1
+                    while k <= cap and f"Speaker {k}" in allowed:
+                        k += 1
+                    if k <= cap:
+                        new_cid = f"Speaker {k}"
+                        comp_map[cid] = new_cid
+                        allowed.append(new_cid)
+                        continue
+                allowed.append(cid)
+
+        # Compact any out-of-range speaker already inside allowed (defensive)
+        for i, cid in enumerate(list(allowed)):
+            num = _num_of(cid)
+            if cap < num < 10**8:
+                k = 1
+                while k <= cap and f"Speaker {k}" in allowed:
+                    k += 1
+                if k <= cap:
+                    new_cid = f"Speaker {k}"
+                    comp_map[cid] = new_cid
+                    allowed[i] = new_cid
+
+        if not allowed:
+            return False
+        allowed_set = set(allowed)
+        remap = id_remap or {}
+        stray_map: dict[str, str] = dict(comp_map)
+        for spk in counts:
+            if spk in stray_map or spk in allowed_set:
+                continue
+            cand = remap.get(spk, "")
+            if cand in comp_map:
+                cand = comp_map[cand]
+            stray_map[spk] = cand if cand in allowed_set else allowed[0]
+
+        if not stray_map:
+            return False
+
+        changed = False
+        for x in self.loose:
+            sp = x.get("speaker", "")
+            if sp in stray_map and stray_map[sp] != sp:
+                x["speaker"] = stray_map[sp]
+                changed = True
+        for p in self.paragraphs:
+            segs = p.get("segs")
+            if segs:
+                for it in segs:
+                    sp = it.get("speaker", "")
+                    if sp in stray_map and stray_map[sp] != sp:
+                        it["speaker"] = stray_map[sp]
+                        changed = True
+                spk_set = {it.get("speaker", "") for it in segs if it.get("speaker")}
+                if len(spk_set) == 1:
+                    only = next(iter(spk_set))
+                    if p.get("speaker") != only:
+                        p["speaker"] = only
+                        changed = True
+            sp = p.get("speaker", "")
+            if sp in stray_map and stray_map[sp] != sp:
+                p["speaker"] = stray_map[sp]
+                changed = True
+
+        if changed and self.speaker_names:
+            replaced_targets = set(comp_map.values()) - set(comp_map.keys())
+            new_names: dict[str, str] = {}
+            for old_cid, new_cid in comp_map.items():
+                nm = self.speaker_names.get(old_cid, "")
+                if nm and nm != new_cid:
+                    new_names[new_cid] = nm
+            for cid, nm in self.speaker_names.items():
+                if cid in comp_map or cid in replaced_targets or cid in stray_map:
+                    continue
+                if cid not in new_names and nm and nm != cid:
+                    new_names[cid] = nm
+            self.speaker_names = new_names
+        return changed
+
+    def enforce_max_speakers(self, max_speakers: int,
+                             allowed_speakers: Optional[list[str]] = None,
+                             id_remap: Optional[dict[str, str]] = None) -> bool:
+        """Remap any stray/orphan speakers in State so distinct speakers stay within 1..max_speakers."""
+        with self.lock:
+            changed = self._enforce_max_speakers_locked(
+                max_speakers, allowed_speakers=allowed_speakers, id_remap=id_remap,
+            )
+            if changed:
+                self.rev += 1
+        if changed:
+            self.emit("speakers", None)
+        return changed
+
     def apply_cluster_remap(self, mapping: dict[int, str],
                             new_speaker_names: Optional[dict[str, str]] = None,
-                            id_remap: Optional[dict[str, str]] = None) -> bool:
+                            id_remap: Optional[dict[str, str]] = None,
+                            max_speakers: int = 0,
+                            allowed_speakers: Optional[list[str]] = None) -> bool:
         """Apply a full cluster remap (from merge/dissolve/max-speakers) and updated names."""
-        if not mapping and not id_remap and new_speaker_names is None:
+        cap = int(max_speakers) if int(max_speakers or 0) >= 2 else 0
+        if not mapping and not id_remap and new_speaker_names is None and cap < 2:
             return False
+        changed = False
         with self.lock:
             if mapping or id_remap:
                 self._apply_mapping_locked(mapping or {}, id_remap=id_remap)
+                changed = True
             if new_speaker_names is not None:
                 self.speaker_names = {
                     k: v.strip() for k, v in new_speaker_names.items()
                     if k and v and v.strip() and v.strip() != k
                 }
-            self.rev += 1
-        self.emit("speakers", None)
-        return True
+                changed = True
+            if cap >= 2:
+                if self._enforce_max_speakers_locked(cap, allowed_speakers=allowed_speakers, id_remap=id_remap):
+                    changed = True
+            if changed:
+                self.rev += 1
+        if changed:
+            self.emit("speakers", None)
+        return changed
 
     def merge_speakers_fallback(self, src_cid: str, dst_cid: str) -> bool:
         """Merge *src_cid* into *dst_cid* directly in State when voiceprints are unavailable."""
