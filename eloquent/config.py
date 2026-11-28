@@ -50,6 +50,14 @@ ISLAND_SIZES = (
     ("large", "Large"),
 )
 
+# Continuous Dynamic Island sizing bounds (logical pixels of the visible pill card)
+ISLAND_MIN_W = 76             # bare-minimum recording signal pill (orb + live waveform)
+ISLAND_CAPTION_MIN_W = 160    # minimum pill width to reveal live caption text
+ISLAND_PILL_MIN_W = 248       # minimum pill width to include speaker/mode pill alongside caption
+ISLAND_DEFAULT_W = 340
+ISLAND_MAX_W = 860
+_LEGACY_ISLAND_WIDTHS = {"small": 280, "medium": 340, "large": 420}
+
 
 def normalize_overlap_mode(value: Optional[str]) -> str:
     """Normalize overlap audio separation mode to ``'off'``, ``'manual'``, or ``'auto'``."""
@@ -58,9 +66,20 @@ def normalize_overlap_mode(value: Optional[str]) -> str:
 
 
 def normalize_island_size(value: Optional[str]) -> str:
-    """Normalize the Dynamic Island size preset to ``'small'``, ``'medium'``, or ``'large'``."""
+    """Normalize the legacy Dynamic Island size preset to ``'small'``, ``'medium'``, or ``'large'``."""
     v = str(value or "").strip().lower()
     return v if v in ("small", "medium", "large") else "medium"
+
+
+def normalize_island_width(value: Optional[int], fallback_size: Optional[str] = "medium") -> int:
+    """Resolve a continuous Dynamic Island width in ``[ISLAND_MIN_W, ISLAND_MAX_W]``."""
+    try:
+        w = int(value or 0)
+    except (TypeError, ValueError):
+        w = 0
+    if w <= 0:
+        w = _LEGACY_ISLAND_WIDTHS.get(normalize_island_size(fallback_size), ISLAND_DEFAULT_W)
+    return max(ISLAND_MIN_W, min(ISLAND_MAX_W, w))
 
 
 def is_arabic_speech(value: Optional[str]) -> bool:
@@ -134,7 +153,9 @@ class Settings:
     restore_clipboard: bool = True    # restore previous clipboard text after dictation paste
     dictation_sound: bool = True      # play subtle chimes on dictation start and paste
     always_on_top: bool = True
-    island_size: str = "medium"       # small | medium | large
+    island_size: str = "medium"       # legacy fallback preset (small | medium | large)
+    island_width: int = 0             # 0 = derive from legacy preset; otherwise custom pill width (72..860 px)
+    island_expanded: Optional[list] = None  # optional saved [width, height] for expanded transcript drawer
     widget_pos: Optional[list] = None
     web_port: int = 8765
 
@@ -150,6 +171,19 @@ class Settings:
                     setattr(s, k, v)
             s.speech_language = normalize_speech_language(s.speech_language)
             s.island_size = normalize_island_size(s.island_size)
+            try:
+                iw = int(s.island_width or 0)
+            except (TypeError, ValueError):
+                iw = 0
+            s.island_width = max(ISLAND_MIN_W, min(ISLAND_MAX_W, iw)) if iw > 0 else 0
+            if isinstance(s.island_expanded, (list, tuple)) and len(s.island_expanded) >= 2:
+                try:
+                    ew, eh = int(s.island_expanded[0]), int(s.island_expanded[1])
+                    s.island_expanded = [max(340, min(1600, ew)), max(210, min(1200, eh))]
+                except (TypeError, ValueError):
+                    s.island_expanded = None
+            else:
+                s.island_expanded = None
             s.overlap_mode = normalize_overlap_mode(s.overlap_mode)
             s.overlap_audio_model = (str(s.overlap_audio_model or "").strip() or DEFAULT_OVERLAP_AUDIO_MODEL)
             try:
